@@ -1,6 +1,6 @@
 import random
 
-from dcs_world.world import Map
+from dcs_world.world import Map, MapConfig
 
 
 # ============================================================
@@ -9,21 +9,21 @@ from dcs_world.world import Map
 
 SEED = 42
 
-ROWS = 5
-COLS = 5
-SPACING = 1.0
+ROWS = 10
+COLS = 10
+SPACING = 2.0
 
 BUILDING_PROBABILITY = 0.6
 OBSTACLE_PROBABILITY = 0.2
 
-ROAD_WIDTH = 0.2
+ROAD_WIDTH = 0.5
 ROAD_HEIGHT = 0.01
 
-BUILDING_MIN_SIZE = 0.5
-BUILDING_MAX_SIZE = 0.5
-BUILDING_HEIGHT = 1.0
+BUILDING_MIN_SIZE = 0.5*2
+BUILDING_MAX_SIZE = 0.5*2
+BUILDING_HEIGHT = 2.0
 
-OBSTACLE_SIZE = 0.1
+OBSTACLE_SIZE = 0.5
 
 GROUND_HEIGHT = 0.2
 
@@ -309,8 +309,17 @@ def sysCall_init():
     sim = require("sim")
     visual_rng = random.Random(SEED)
 
-    world_map = Map()
-
+    config = MapConfig(
+        seed=SEED,
+        rows=ROWS,
+        cols=COLS,
+        spacing=SPACING,
+        building_probability=BUILDING_PROBABILITY,
+        obstacle_probability=OBSTACLE_PROBABILITY
+    )
+    
+    world_map = Map(config)
+    
     world_map.generate_map()
 
     visualize_map(world_map)
