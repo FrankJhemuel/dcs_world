@@ -193,19 +193,13 @@ def visualize_roads(world_map):
 
 def visualize_buildings(world_map):
     """Visualize buildings using their generated center positions."""
-
+    
     for index, building in enumerate(world_map.buildings):
+
         position = building.position
 
-        width = visual_rng.uniform(
-            BUILDING_MIN_SIZE,
-            BUILDING_MAX_SIZE
-        )
-
-        depth = visual_rng.uniform(
-            BUILDING_MIN_SIZE,
-            BUILDING_MAX_SIZE
-        )
+        width = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
+        depth = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
 
         handle = create_box(
             f"GeneratedMap_Building_{index}",
@@ -220,6 +214,17 @@ def visualize_buildings(world_map):
                 BUILDING_HEIGHT
             ],
             [0.65, 0.65, 0.70]
+        )
+
+        color = [0.0, 1.0, 0.0] if building.poi_status.is_poi else [0.65, 0.65, 0.70]
+        
+        print(f"Building {index}: POI status = {building.poi_status.is_poi}, Color = {color}")
+
+        sim.setShapeColor(
+            handle,
+            "",
+            sim.colorcomponent_ambient_diffuse,
+            color
         )
 
         sim.setShapeColor(

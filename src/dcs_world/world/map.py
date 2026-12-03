@@ -143,7 +143,8 @@ class Map:
                     intersections[row][col],
                     intersections[row + 1][col],
                 )
-
+        
+        building_seed = self.config.seed
         # Generate buildings at block centers.
         for row in range(rows):
             for col in range(cols):
@@ -157,6 +158,10 @@ class Map:
 
                 # Adapt this constructor to your Building class.
                 building = Building(center)
+                building.set_poi_status_random(seed=building_seed)
+                
+                building_seed += 1  # Increment seed for next building to ensure different randomization
+                
                 self.add_building(building)
 
         # Generate obstacles on horizontal road segments.
