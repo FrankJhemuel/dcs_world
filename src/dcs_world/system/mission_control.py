@@ -10,6 +10,8 @@ from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 from dcs_world.system.model.robot_model import RobotModel
+from dcs_world.config.config_loader import ConfigLoader
+from dcs_world.world.map import MapConfig
 
 
 class MissionControl:
@@ -30,6 +32,7 @@ class MissionControl:
         # ============================================================
 
         self.map = Map()
+        self.map.generate_map()
 
         # ============================================================
         # ENVIRONMENTAL OBSERVATIONS
@@ -61,7 +64,7 @@ class MissionControl:
     # ===============================================================
     # ROBOT MANAGEMENT - TASKS
     # ================================================================
-    
+
     def get_available_robots_for_task(
         self,
         robot_type: str | None = None
@@ -87,15 +90,15 @@ class MissionControl:
             and robot.task_status in available_task_states
             and (robot_type is None or robot.robot_type == robot_type)
         }
-    
+
     # ================================================================
     # TASKS
     # ================================================================
-    
+
     # ---------------------------------------------------------------
     # EXPLORATION
     # ---------------------------------------------------------------
-    
+
     def plan_exploration_mission(
         self,
         drone_ids: list[str],
@@ -123,7 +126,7 @@ class MissionControl:
 
         # Convert intersections into Pose waypoints.
         return self.generate_exploration_waypoints(assignments)
-    
+
     def validate_exploration_area(
         self,
         exploration_area: tuple[float, float, float, float],
@@ -142,7 +145,7 @@ class MissionControl:
             or y_max > map_y_max
         ):
             raise ValueError("Exploration area must be within map boundaries.")
-        
+
     def get_exploration_bounds(self) -> tuple[float, float, float, float]:
         config = self.map.config
 
@@ -153,7 +156,7 @@ class MissionControl:
         y_max = config.rows * config.spacing
 
         return x_min, x_max, y_min, y_max
-    
+
     def divide_exploration_area(
         self,
         drone_ids: list[str],
@@ -194,7 +197,7 @@ class MissionControl:
             )
 
         return regions
-    
+
     def assign_intersections_to_regions(
         self,
         regions: dict[str, tuple[float, float, float, float]],
@@ -222,7 +225,7 @@ class MissionControl:
                     break
 
         return assignments
-    
+
     def generate_exploration_waypoints(
         self,
         assignments: dict[str, list[Position]],
@@ -247,7 +250,7 @@ class MissionControl:
             ]
 
         return waypoints
-    
+
     # ================================================================
     # ROBOT MANAGEMENT - DEPLOYMENT
     # ================================================================
@@ -395,7 +398,7 @@ class MissionControl:
         y_max = config.rows * config.spacing
 
         return x_min, x_max, y_min, y_max
-    
+
     # ================================================================
     # ENVIRONMENT MODEL - POINTS OF INTEREST
     # ================================================================

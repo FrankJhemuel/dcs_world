@@ -1,0 +1,23 @@
+seed: 42
+
+rows: 10
+cols: 10
+spacing: 2.0
+
+building_probability: 0.6
+obstacle_probability: 0.2
+
+road_width: 0.5
+road_height: 0.01
+
+building_min_size: 1.0
+building_max_size: 1.0
+building_height: 2.0
+
+obstacle_size: 0.5
+
+ground_height: 0.2
+
+road_clearance: 0.001
+
+building_opacity: 0.5

@@ -41,6 +41,7 @@ class NavigationController:
         self,
         current_pose: Pose,
         target_pose: Pose,
+        obstacle_poses: list[Pose] = None, # Decentralized obstacle avoidance is not implemented yet, but this parameter is reserved for future use.
     ) -> Twist:
         """Compute a body-frame velocity command toward the target."""
 

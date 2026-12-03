@@ -76,3 +76,7 @@ The architecture is still evolving as the library develops.
 - `uv.lock` — Records resolved dependency versions for reproducible environments.
 - `.python-version` — Specifies the Python version used by the project.
 - `py.typed` — Marks the package as providing type information for static type checkers.
+
+## TODO
+
+ - Fix mission control map model.

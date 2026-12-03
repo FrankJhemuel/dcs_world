@@ -7,29 +7,29 @@ from dcs_world.world import Map, MapConfig
 # CONFIGURATION
 # ============================================================
 
-SEED = 42
+SEED = None
 
-ROWS = 10
-COLS = 10
-SPACING = 2.0
+ROWS = None
+COLS = None
+SPACING = None
 
-BUILDING_PROBABILITY = 0.6
-OBSTACLE_PROBABILITY = 0.2
+BUILDING_PROBABILITY =None
+OBSTACLE_PROBABILITY = None
 
-ROAD_WIDTH = 0.5
-ROAD_HEIGHT = 0.01
+ROAD_WIDTH = None
+ROAD_HEIGHT = None
 
-BUILDING_MIN_SIZE = 0.5*2
-BUILDING_MAX_SIZE = 0.5*2
-BUILDING_HEIGHT = 2.0
+BUILDING_MIN_SIZE = None
+BUILDING_MAX_SIZE = None
+BUILDING_HEIGHT = None
 
-OBSTACLE_SIZE = 0.5
+OBSTACLE_SIZE = None
 
-GROUND_HEIGHT = 0.2
+GROUND_HEIGHT = None
 
-ROAD_CLEARANCE = 0.001
+ROAD_CLEARANCE = None
 
-BUILDING_OPACITY = 0.5
+BUILDING_OPACITY = None
 
 
 # * ============================================================
@@ -46,7 +46,8 @@ map_handle = None
 sim = None
 
 # Dedicated random generator for visualization.
-visual_rng = random.Random(SEED)
+visual_rng = None
+
 
 
 # * ============================================================
@@ -261,8 +262,7 @@ def visualize_obstacles(world_map):
 
 
 def visualize_map(world_map):
-    """Create the complete map visualization."""
-
+    """Create the complete map visualization."""    
     clear_generated_objects()
 
     # Create the root of the generated map hierarchy.
@@ -305,20 +305,35 @@ def sysCall_init():
     """Generate and visualize the map when simulation starts."""
 
     global sim, visual_rng
+    
+    global SEED, ROWS, COLS, SPACING
+    global BUILDING_PROBABILITY, OBSTACLE_PROBABILITY
+    global ROAD_WIDTH, ROAD_HEIGHT
+    global BUILDING_MIN_SIZE, BUILDING_MAX_SIZE, BUILDING_HEIGHT
+    global OBSTACLE_SIZE
+    global GROUND_HEIGHT, ROAD_CLEARANCE, BUILDING_OPACITY
 
     sim = require("sim")
-    visual_rng = random.Random(SEED)
-
-    config = MapConfig(
-        seed=SEED,
-        rows=ROWS,
-        cols=COLS,
-        spacing=SPACING,
-        building_probability=BUILDING_PROBABILITY,
-        obstacle_probability=OBSTACLE_PROBABILITY
-    )
     
-    world_map = Map(config)
+    world_map = Map()
+    
+    SEED = world_map.config.seed
+    ROWS = world_map.config.rows
+    COLS = world_map.config.cols
+    SPACING = world_map.config.spacing
+    BUILDING_PROBABILITY = world_map.config.building_probability
+    OBSTACLE_PROBABILITY = world_map.config.obstacle_probability
+    ROAD_WIDTH = world_map.config.road_width
+    ROAD_HEIGHT = world_map.config.road_height
+    BUILDING_MIN_SIZE = world_map.config.building_min_size
+    BUILDING_MAX_SIZE = world_map.config.building_max_size
+    BUILDING_HEIGHT = world_map.config.building_height
+    OBSTACLE_SIZE = world_map.config.obstacle_size
+    GROUND_HEIGHT = world_map.config.ground_height
+    ROAD_CLEARANCE = world_map.config.road_clearance
+    BUILDING_OPACITY = world_map.config.building_opacity
+    
+    visual_rng = random.Random(SEED)
     
     world_map.generate_map()
 

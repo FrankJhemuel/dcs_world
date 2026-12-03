@@ -3,6 +3,7 @@ import random
 
 from dcs_world.infrastructure import Building, RoadNetwork
 from dcs_world.geometry.position import Position
+from dcs_world.config.config_loader import ConfigLoader
 
 
 @dataclass
@@ -11,23 +12,40 @@ class MapConfig:
 
     seed: int = 42
 
-    rows: int = 5
-    cols: int = 5
-    spacing: float = 1.0
+    rows: int = 10
+    cols: int = 10
+    spacing: float = 2.0
 
     building_probability: float = 0.6
     obstacle_probability: float = 0.2
 
-    min_building_size: float = 0.5
-    max_building_size: float = 0.5
+    road_width: float = 0.5
+    road_height: float = 0.01
 
+    building_min_size: float = 0.5*2
+    building_max_size: float = 0.5*2
+    building_height: float = 2.0
+
+    obstacle_size: float = 0.5
+
+    ground_height: float = 0.2
+
+    road_clearance: float = 0.001
+
+    building_opacity: float = 0.5
 
 class Map:
     """Map representation for a DCS World scenario."""
 
-    def __init__(self, config: MapConfig = MapConfig()):
-        self.config = config
-
+    def __init__(self, config: MapConfig = None):
+        if config is None:
+            config_loader = ConfigLoader("map_config.yaml")
+            config_loader.load_config()
+            config_data = config_loader.get_config()
+            self.config = MapConfig(**config_data)
+        else:
+            self.config = config
+        
         self.buildings: list[Building] = []
         self.road_network: RoadNetwork = RoadNetwork()
         self.obstacles: list[Position] = []
@@ -62,8 +80,8 @@ class Map:
         spacing = config.spacing
         building_probability = config.building_probability
         obstacle_probability = config.obstacle_probability
-        min_building_size = config.min_building_size
-        max_building_size = config.max_building_size
+        building_min_size = config.building_min_size
+        building_max_size = config.building_max_size
 
         if rows < 1 or cols < 1:
             raise ValueError("rows and cols must be positive.")
@@ -82,7 +100,7 @@ class Map:
             )
 
         if not (
-            0 < min_building_size <= max_building_size < spacing
+            0 < building_min_size <= building_max_size < spacing
         ):
             raise ValueError(
                 "Building dimensions must be positive, ordered, "
