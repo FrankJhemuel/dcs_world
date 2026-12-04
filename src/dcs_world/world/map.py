@@ -238,6 +238,21 @@ class Map:
             if building.position == position:
                 return building
         return None
+    
+    def get_building_by_id(self, building_id: str) -> Building | None:
+        """Retrieve a building by its unique identifier.
+
+        Args:
+            building_id: The unique identifier of the building.
+
+        Returns:
+            The building with the specified ID, or None if no
+            building exists with that ID.
+        """
+        for building in self.buildings:
+            if building.id == building_id:
+                return building
+        return None
 
     # === ROAD NETWORK ===
 

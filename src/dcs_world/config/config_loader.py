@@ -64,10 +64,10 @@ class ConfigLoader:
         # Override defaults with YAML values.
         configuration.update(file_configuration)
 
-        print(
-            f"Read Configuration from file ({config_path}): "
-            f"{configuration}"
-        )
+        # print(
+        #     f"Read Configuration from file ({config_path}): "
+        #     f"{configuration}"
+        # )
 
         if config_class is not None:
             return config_class(**configuration)

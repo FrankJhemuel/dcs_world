@@ -144,4 +144,4 @@ class POIMessage:
 
     timestamp: float
     id: str
-    building_position: Position
+    building_id: str

@@ -3,12 +3,14 @@ from dcs_world.communication import Subscriber, Publisher
 from dcs_world.geometry import Pose
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.communication.messages import (
+    POIMessage,
     RobotStatusMessage,
     RobotActivationMessage,
     RobotDeactivationMessage,
     ExplorationTaskMessage,
 )
 from dcs_world.coppelia.utils import get_next_drone_id
+from dcs_world.system.model.poi_model import POIModel
 
 # ============================================================
 # CONFIGURATION
@@ -18,9 +20,24 @@ from dcs_world.coppelia.utils import get_next_drone_id
 DETECTION_PERIOD = 0.1  # seconds (10 Hz)
 DETECTION_RANGE = 0.5    # meters
 
+# Topics
+
+# Subscribers
+RESET_POSE_TOPIC_EXT = "reset_pose"
+ACTIVATE_TOPIC_EXT = "activate"
+DEACTIVATE_TOPIC_EXT = "deactivate"
+EXPLORATION_REQUEST_TOPIC_EXT = "explore.request"
+
+# Publishers
+
+EXPLORATION_RESPONSE_TOPIC_EXT = "explore.response"
+STATUS_TOPIC_EXT = "status"
+POI_DETECTION_TOPIC_EXT = "poi"
+
 # ============================================================
 # CALLBACKS
 # ============================================================
+
 
 def set_target_pose(pose, target_handle):
     """Update the target visualization in CoppeliaSim."""
@@ -111,28 +128,28 @@ def initialize_pubsub():
 
     # Reset pose
     self.reset_pose_sub = Subscriber(
-        topic=f"{self.drone.id}.reset_pose",
+        topic=f"{self.drone.id}.{RESET_POSE_TOPIC_EXT}",
         message_type=Pose,
         callback=on_reset_pose,
     )
 
     # Activation commands
     self.activate_sub = Subscriber(
-        topic=f"{self.drone.id}.activate",
+        topic=f"{self.drone.id}.{ACTIVATE_TOPIC_EXT}",
         message_type=RobotActivationMessage,
         callback=on_activate,
     )
 
     # Deactivation commands
     self.deactivate_sub = Subscriber(
-        topic=f"{self.drone.id}.deactivate",
+        topic=f"{self.drone.id}.{DEACTIVATE_TOPIC_EXT}",
         message_type=RobotDeactivationMessage,
         callback=on_deactivate,
     )
 
     # Exploration task requests
     self.exploration_request_sub = Subscriber(
-        topic=f"{self.drone.id}.explore.request",
+        topic=f"{self.drone.id}.{EXPLORATION_REQUEST_TOPIC_EXT}",
         message_type=ExplorationTaskMessage,
         callback=on_exploration_request,
     )
@@ -143,13 +160,19 @@ def initialize_pubsub():
 
     # Robot status
     self.status_pub = Publisher(
-        topic=f"{self.drone.id}.status",
+        topic=f"{self.drone.id}.{STATUS_TOPIC_EXT}",
         handshake=True,
     )
 
     # Exploration task responses
     self.exploration_response_pub = Publisher(
-        topic=f"{self.drone.id}.explore.response",
+        topic=f"{self.drone.id}.{EXPLORATION_RESPONSE_TOPIC_EXT}",
+        handshake=True,
+    )
+
+    # Point of interest detections
+    self.poi_detection_pub = Publisher(
+        topic=f"{self.drone.id}.{POI_DETECTION_TOPIC_EXT}",
         handshake=True,
     )
 
@@ -167,6 +190,7 @@ def initialize_pubsub():
     self.publishers = [
         self.status_pub,
         self.exploration_response_pub,
+        self.poi_detection_pub,
     ]
 
 
@@ -199,6 +223,20 @@ def publish_status():
     )
 
 
+def publish_poi_detection():
+    """Publish a detected point of interest."""
+
+    for building_id in self.detected_buildings:
+        poi_message = POIMessage(
+            timestamp=sim.getSimulationTime(),
+            id=self.drone.id,
+            building_id=building_id,
+        )
+        self.poi_detection_pub.publish(poi_message)
+        print(
+            f"[Drone] Detected POI: {building_id} at time {poi_message.timestamp}")
+
+
 def cleanup_pubsub():
     """Close all communication endpoints."""
 
@@ -211,6 +249,7 @@ def cleanup_pubsub():
 # ============================================================
 # SENSOR
 # ============================================================
+
 
 def detect_objects():
     """Detect the closest object from each directional proximity sensor."""
@@ -257,23 +296,24 @@ def detect_objects():
 # INITIALIZATION
 # ============================================================
 
+
 def sysCall_init():
 
     global sim
     sim = require("sim")
-    
+
     # --------------------------------------------------------
     # Global Variables
     # --------------------------------------------------------
     self.obstacles = []
     self.detected_buildings = set()
-    
+
     self.detection_timer = 0.0
-    
+
     # --------------------------------------------------------
     # Initialize handles
     # --------------------------------------------------------
-    
+
     initialize_handles()
 
     # --------------------------------------------------------
@@ -287,7 +327,7 @@ def sysCall_init():
     self.prox_back = sim.getObject("../prox_back")
     self.prox_left = sim.getObject("../prox_left")
     self.prox_right = sim.getObject("../prox_right")
-    
+
     self.proximity_sensors = {
         "front": self.prox_front,
         "back": self.prox_back,
@@ -368,27 +408,18 @@ def sysCall_init():
 
 def sysCall_actuation():
 
-    # --------------------------------------------------------
     # Receive pending messages
-    # --------------------------------------------------------
-
     receive_messages()
 
     # Do not update drone while stored
     if not self.active:
         return
 
-    # --------------------------------------------------------
     # Execute autonomous behavior
-    # --------------------------------------------------------
-
     self.drone.run(self.dt,
-                   obstacle_poses = self.obstacles)
+                   obstacle_poses=self.obstacles)
 
-    # --------------------------------------------------------
     # Publish task lifecycle events
-    # --------------------------------------------------------
-
     publish_pending_task_response()
 
     # --------------------------------------------------------
@@ -400,16 +431,16 @@ def sysCall_actuation():
         self.target_handle,
     )
 
-    # --------------------------------------------------------
     # Publish robot telemetry
-    # --------------------------------------------------------
-
     publish_status()
 
+    # Publish detected POIs
+    publish_poi_detection()
 
 # ============================================================
 # SENSING
 # ============================================================
+
 
 def sysCall_sensing():
 

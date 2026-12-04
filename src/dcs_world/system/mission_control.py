@@ -38,7 +38,7 @@ class MissionControl:
 
         self.civilians: list[CivilianModel] = []
         self.obstacles: list[ObstacleModel] = []
-        self.pois: list[POIModel] = []
+        self.pois: dict[str, POIModel] = {}
 
     # ================================================================
     # MISSION CONTROL
@@ -248,6 +248,25 @@ class MissionControl:
             ]
 
         return waypoints
+
+    # ---------------------------------------------------------------
+    # POI HANDLING
+    # ---------------------------------------------------------------
+
+    def register_poi(self, poi_model: POIModel) -> None:
+        """Register a building as a point of interest at the given position."""
+
+        building = self.map.get_building_by_id(poi_model.building_id)
+
+        if building is None:
+            raise ValueError(
+                f"No building found with ID '{poi_model.building_id}'.")
+
+        if not building.poi_status.is_poi:
+            # Building is not marked as a point of interest. Check is done here instead of in the drone to avoid unnecessary communication overhead.
+            return
+
+        self.pois[poi_model.building_id] = poi_model
 
     # ================================================================
     # ROBOT MANAGEMENT - DEPLOYMENT

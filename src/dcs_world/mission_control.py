@@ -5,12 +5,14 @@ import queue
 
 from dcs_world.robot.utils.robot_status import RobotStatus
 from dcs_world.system import MissionControl
+from dcs_world.system.model.poi_model import POIModel
 from dcs_world.system.model.robot_model import RobotModel
 from dcs_world.system.model.robot_model import DeploymentState
 
 from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
+    POIMessage,
     RobotStatusMessage,
     RobotDeploymentMessage,
     RobotStorageMessage,
@@ -21,9 +23,9 @@ from dcs_world.communication.messages import (
 
 from dcs_world.geometry import Pose
 
-#* ============================================================
-#* CONFIGURATION
-#* ============================================================
+# * ============================================================
+# * CONFIGURATION
+# * ============================================================
 
 MISSION_CONTROL_FREQUENCY = 5.0  # Hz
 
@@ -39,11 +41,13 @@ STORE_RESPONSE_TOPIC = "base.store.response"
 ROBOT_STATUS_TOPIC = "*.status"
 EXPLORATION_RESPONSE_TOPIC = "drone_*.explore.response"
 
+POI_DETECTION_TOPIC = "drone_*.poi"
+
 SEED = 42
 
-#* ============================================================
-#* GLOBAL VARIABLES
-#* ============================================================
+# * ============================================================
+# * GLOBAL VARIABLES
+# * ============================================================
 
 mission_control = None
 
@@ -55,9 +59,9 @@ exploration_publishers = {}
 command_queue = queue.Queue()
 
 
-#* ============================================================
-#* CALLBACKS
-#* ============================================================
+# * ============================================================
+# * CALLBACKS
+# * ============================================================
 
 # Robot callbacks
 
@@ -85,6 +89,7 @@ def on_robot_status(msg: RobotStatusMessage):
 
 # Deployment callbacks
 
+
 def on_deployment_response(msg: RobotManagementResponseMessage):
     """Process deployment responses received from the base."""
 
@@ -98,6 +103,7 @@ def on_deployment_response(msg: RobotManagementResponseMessage):
         print(f"[MissionControl] Reason: {msg.reason}")
 
 # Storage callbacks
+
 
 def on_storage_response(msg: RobotManagementResponseMessage):
     """Process storage responses received from the base."""
@@ -113,6 +119,7 @@ def on_storage_response(msg: RobotManagementResponseMessage):
 
 # Exploration callbacks
 
+
 def on_exploration_response(msg: ExplorationResponseMessage):
     """Process exploration task responses received from a drone."""
 
@@ -126,11 +133,24 @@ def on_exploration_response(msg: ExplorationResponseMessage):
     if msg.reason:
         print(f"[MissionControl] Reason: {msg.reason}")
 
-#* ============================================================
-#* COMMUNICATION
-#* ============================================================
+# POI callbacks
+
+
+def on_poi_message(msg: 'POIMessage'):
+    """Process incoming POI messages from drones."""
+
+    # All buildings are registered in the mission control, so we can create a POIModel from the message but instead of getting poi directly, we will get the building_id from the message and use it to register the POI in the mission control. This is a simplified approach, and in a real-world scenario, the drone would detect if the building is a POI or not, and send that information in the message. The mission control would then use that information to update the list of POIs.
+
+    poi_model = POIModel.from_status_message(msg)
+
+    mission_control.register_poi(poi_model)
+
+# * ============================================================
+# * COMMUNICATION
+# * ============================================================
 
 # Endpoint initialization
+
 
 def initialize_handles():
     """Initialize communication endpoint collections."""
@@ -143,6 +163,7 @@ def initialize_handles():
     exploration_publishers.clear()
 
 # Publisher and subscriber initialization
+
 
 def initialize_pubsub():
 
@@ -174,6 +195,12 @@ def initialize_pubsub():
         callback=on_exploration_response,
     )
 
+    poi_sub = Subscriber(
+        topic=POI_DETECTION_TOPIC,
+        message_type=POIMessage,
+        callback=on_poi_message,
+    )
+
     # --------------------------------------------------------
     # Publishers
     # --------------------------------------------------------
@@ -195,6 +222,7 @@ def initialize_pubsub():
         deployment_response_sub,
         storage_response_sub,
         exploration_response_sub,
+        poi_sub,
     ])
 
     publishers.extend([
@@ -203,6 +231,7 @@ def initialize_pubsub():
     ])
 
 # Exploration publisher management
+
 
 def get_exploration_publisher(robot_id: str) -> Publisher:
     """Get or create an exploration publisher for a drone."""
@@ -218,6 +247,7 @@ def get_exploration_publisher(robot_id: str) -> Publisher:
 
 # Message reception
 
+
 def receive_messages():
     """Process pending messages from all subscribers."""
 
@@ -225,6 +255,7 @@ def receive_messages():
         subscriber.receive()
 
 # Communication cleanup
+
 
 def cleanup_pubsub():
     """Close all communication endpoints."""
@@ -239,11 +270,12 @@ def cleanup_pubsub():
     publishers.clear()
     exploration_publishers.clear()
 
-#* ============================================================
-#* ROBOT MANAGEMENT
-#* ============================================================
+# * ============================================================
+# * ROBOT MANAGEMENT
+# * ============================================================
 
 # Deployment
+
 
 def request_deployment(robot_id: str):
     """Request deployment of a robot through the base."""
@@ -257,6 +289,7 @@ def request_deployment(robot_id: str):
     )
 
 # Deployment confirmation
+
 
 def wait_for_deployment(robot_id: str) -> bool:
     """Wait until a drone reports that it has been deployed."""
@@ -287,6 +320,7 @@ def wait_for_deployment(robot_id: str) -> bool:
     return False
 
 # Sequential deployment
+
 
 def deploy_drones_sequentially(drone_ids: list[str]) -> bool:
     """Deploy drones sequentially with a stagger delay."""
@@ -367,6 +401,7 @@ def deploy_drones_sequentially(drone_ids: list[str]) -> bool:
 
 # Storage
 
+
 def request_storage(robot_id: str):
     """Request storage of a robot through the base."""
 
@@ -378,11 +413,12 @@ def request_storage(robot_id: str):
         f"[MissionControl] Storage requested: {robot_id}"
     )
 
-#* ============================================================
-#* EXPLORATION MANAGEMENT
-#* ============================================================
+# * ============================================================
+# * EXPLORATION MANAGEMENT
+# * ============================================================
 
 # Exploration task assignment
+
 
 def assign_exploration_task(
     robot_id: str,
@@ -417,6 +453,7 @@ def assign_exploration_task(
     )
 
 # Exploration mission execution
+
 
 def execute_exploration_mission(drone_ids, exploration_area):
     """Stagger drone deployment and assign tasks individually."""
@@ -488,11 +525,12 @@ def execute_exploration_mission(drone_ids, exploration_area):
 
     print("\n[MissionControl] Exploration mission dispatched.")
 
-#* ============================================================
-#* MENU INTERFACE
-#* ============================================================
+# * ============================================================
+# * MENU INTERFACE
+# * ============================================================
 
 # Robot information
+
 
 def display_robots():
     """Display all registered robots."""
@@ -518,7 +556,33 @@ def display_robots():
 
     print("=======================================\n")
 
+# POI information
+
+
+def display_pois():
+    """Display all registered points of interest (POIs)."""
+
+    pois = mission_control.pois
+
+    print("\n========== REGISTERED POIs ==========")
+
+    if not pois:
+        print("No POIs registered.")
+        return
+
+    for building_id, poi in pois.items():
+        building = mission_control.map.get_building_by_id(building_id)
+
+        print(
+            f"Building ID: {building.id} | "
+            f"Position: ({building.position.x:.2f}, {building.position.y:.2f}) | "
+            f"Last detected by robot id: {poi.id}"
+        )
+
+    print("=====================================\n")
+
 # Manual exploration menu
+
 
 def menu_assign_exploration():
     """Collect exploration task information from the user."""
@@ -558,6 +622,7 @@ def menu_assign_exploration():
     )
 
 # Exploration planning menu
+
 
 def menu_plan_exploration():
     """Collect drone selection and exploration area."""
@@ -660,6 +725,7 @@ def menu_plan_exploration():
 
 # Main menu
 
+
 def display_menu():
     """Display available Mission Control commands."""
 
@@ -672,10 +738,12 @@ def display_menu():
     print("3. Request drone deployment")
     print("4. Request drone storage")
     print("5. Plan and assign exploration mission")
+    print("6. List registered points of interest (POIs)")
     print("0. Exit")
     print("========================================")
 
 # Menu input
+
 
 def menu_input_loop():
     """Continuously collect user commands."""
@@ -735,11 +803,15 @@ def menu_input_loop():
 
             menu_plan_exploration()
 
-        else:
+        elif choice == "6":
 
+            display_pois()
+
+        else:
             print("[MissionControl] Invalid option.")
 
 # Command processing
+
 
 def process_commands():
     """Process commands collected by the menu interface."""
@@ -792,9 +864,9 @@ def process_commands():
     return True
 
 
-#* ============================================================
-#* INITIALIZATION
-#* ============================================================
+# * ============================================================
+# * INITIALIZATION
+# * ============================================================
 
 def initialization():
     """Initialize Mission Control and communication."""
@@ -823,9 +895,9 @@ def initialization():
     )
 
 
-#* ============================================================
-#* EXECUTION
-#* ============================================================
+# * ============================================================
+# * EXECUTION
+# * ============================================================
 
 def main():
 
@@ -903,9 +975,9 @@ def main():
         )
 
 
-#* ============================================================
-#* ENTRY POINT
-#* ============================================================
+# * ============================================================
+# * ENTRY POINT
+# * ============================================================
 
 if __name__ == "__main__":
     main()

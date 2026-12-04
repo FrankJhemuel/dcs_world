@@ -1,14 +1,12 @@
 from dataclasses import dataclass, fields
 
-from dcs_world.geometry.position import Position
-
-
 @dataclass
 class POIModel:
     """Represent the observations collected by a robot regarding points of interest."""
 
     timestamp: float
-    building_position: Position
+    id: str
+    building_id: str
     
     
     @classmethod
