@@ -10,6 +10,13 @@ from dcs_world.communication.messages import (
 )
 from dcs_world.coppelia.utils import get_next_drone_id
 
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+# Proximity detection
+DETECTION_PERIOD = 0.1  # seconds (10 Hz)
+DETECTION_RANGE = 0.5    # meters
 
 # ============================================================
 # CALLBACKS
@@ -201,6 +208,50 @@ def cleanup_pubsub():
     self.subscribers.clear()
     self.publishers.clear()
 
+# ============================================================
+# SENSOR
+# ============================================================
+
+def detect_objects():
+    """Detect the closest object from each directional proximity sensor."""
+
+    self.obstacles = []
+    self.detected_buildings = set()
+
+    for direction, sensor_handle in self.proximity_sensors.items():
+
+        result, distance, point, object_handle, normal = (
+            sim.handleProximitySensor(sensor_handle)
+        )
+
+        if result <= 0:
+            continue
+
+        object_name = sim.getObjectAlias(object_handle)
+
+        # Detection point is expressed in the sensor's reference frame.
+        # Transform it into the drone's reference frame.
+        sensor_matrix = sim.getObjectMatrix(sensor_handle, -1)
+        world_point = sim.multiplyVector(sensor_matrix, point)
+
+        drone_matrix = sim.getObjectMatrix(self.drone_handle, -1)
+        inverse_drone_matrix = sim.getMatrixInverse(drone_matrix)
+
+        relative_point = sim.multiplyVector(
+            inverse_drone_matrix,
+            world_point
+        )
+
+        obstacle_pose = Pose.from_coordinates(
+            x=relative_point[0],
+            y=relative_point[1],
+            z=relative_point[2],
+        )
+
+        self.obstacles.append(obstacle_pose)
+
+        if object_name.startswith("building_"):
+            self.detected_buildings.add(object_name)
 
 # ============================================================
 # INITIALIZATION
@@ -210,7 +261,19 @@ def sysCall_init():
 
     global sim
     sim = require("sim")
-
+    
+    # --------------------------------------------------------
+    # Global Variables
+    # --------------------------------------------------------
+    self.obstacles = []
+    self.detected_buildings = set()
+    
+    self.detection_timer = 0.0
+    
+    # --------------------------------------------------------
+    # Initialize handles
+    # --------------------------------------------------------
+    
     initialize_handles()
 
     # --------------------------------------------------------
@@ -220,6 +283,17 @@ def sysCall_init():
     self.drone_handle = sim.getObject("..")
     self.target_handle = sim.getObject("../target")
     self.base_handle = sim.getObject("../base")
+    self.prox_front = sim.getObject("../prox_front")
+    self.prox_back = sim.getObject("../prox_back")
+    self.prox_left = sim.getObject("../prox_left")
+    self.prox_right = sim.getObject("../prox_right")
+    
+    self.proximity_sensors = {
+        "front": self.prox_front,
+        "back": self.prox_back,
+        "left": self.prox_left,
+        "right": self.prox_right,
+    }
 
     # Detach target while preserving world pose
     sim.setObjectParent(
@@ -308,7 +382,8 @@ def sysCall_actuation():
     # Execute autonomous behavior
     # --------------------------------------------------------
 
-    self.drone.run(self.dt)
+    self.drone.run(self.dt,
+                   obstacle_poses = self.obstacles)
 
     # --------------------------------------------------------
     # Publish task lifecycle events
@@ -337,7 +412,15 @@ def sysCall_actuation():
 # ============================================================
 
 def sysCall_sensing():
-    pass
+
+    if not self.active:
+        return
+
+    self.detection_timer += self.dt
+
+    if self.detection_timer >= DETECTION_PERIOD:
+        self.detection_timer = 0.0
+        detect_objects()
 
 
 # ============================================================

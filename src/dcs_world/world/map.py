@@ -34,18 +34,16 @@ class MapConfig:
 
     building_opacity: float = 0.5
 
+
 class Map:
     """Map representation for a DCS World scenario."""
 
     def __init__(self, config: MapConfig = None):
-        if config is None:
-            config_loader = ConfigLoader("map_config.yaml")
-            config_loader.load_config()
-            config_data = config_loader.get_config()
-            self.config = MapConfig(**config_data)
-        else:
-            self.config = config
-        
+        self.config = config or ConfigLoader.load(
+            "map_config.yaml",
+            MapConfig
+        )
+
         self.buildings: list[Building] = []
         self.road_network: RoadNetwork = RoadNetwork()
         self.obstacles: list[Position] = []
@@ -143,8 +141,9 @@ class Map:
                     intersections[row][col],
                     intersections[row + 1][col],
                 )
-        
+
         building_seed = self.config.seed
+        building_index = 1
         # Generate buildings at block centers.
         for row in range(rows):
             for col in range(cols):
@@ -157,11 +156,14 @@ class Map:
                 )
 
                 # Adapt this constructor to your Building class.
-                building = Building(center)
+                building = Building(
+                    position=center, id=f"building_{building_index}")
                 building.set_poi_status_random(seed=building_seed)
-                
-                building_seed += 1  # Increment seed for next building to ensure different randomization
-                
+
+                # Increment the building index and seed for the next building.
+                building_index += 1
+                building_seed += 1
+
                 self.add_building(building)
 
         # Generate obstacles on horizontal road segments.

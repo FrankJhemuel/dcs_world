@@ -513,6 +513,8 @@ def activate_drone(
         original_properties
     )
 
+    set_drone_detectable(drone_handle, True)
+
 
 def deactivate_drone(drone_handle: int):
 
@@ -524,3 +526,30 @@ def deactivate_drone(drone_handle: int):
         drone_handle,
         properties | INACTIVE_PROPERTIES
     )
+
+    set_drone_detectable(drone_handle, False)
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+
+def set_drone_detectable(drone_handle: int, enabled: bool):
+    """Enable or disable proximity sensor detectability."""
+
+    shapes = sim.getObjectsInTree(
+        drone_handle,
+        sim.object_shape_type,
+        0
+    )
+
+    for shape in shapes:
+
+        properties = sim.getObjectSpecialProperty(shape)
+
+        if enabled:
+            properties |= sim.objectspecialproperty_detectable
+        else:
+            properties &= ~sim.objectspecialproperty_detectable
+
+        sim.setObjectSpecialProperty(shape, properties)

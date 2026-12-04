@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import random
+import uuid
 
 from dcs_world.config.config_loader import ConfigLoader
 from dcs_world.geometry.position import Position
@@ -14,13 +15,15 @@ class POIStatus:
     clear_time: float = 0.0
     can_collapse: bool = False
 
+
 @dataclass
 class BuildingConfig:
-    """Configuration parameters for building generation."""    
+    """Configuration parameters for building generation."""
     is_poi_probability: float = 0.5
     n_civ_range: tuple[int, int] = (0, 10)
     clear_time_range: tuple[float, float] = (1.0, 5.0)
     can_collapse_probability: float = 0.3
+
 
 class Building:
     """A class representing a building in the simulated world."""
@@ -28,7 +31,8 @@ class Building:
     def __init__(self,
                  position: Position,
                  poi_status: POIStatus | None = None,
-                 config: BuildingConfig | None = None
+                 config: BuildingConfig | None = None,
+                 id: str | None = None
                  ) -> None:
         """Initialize a building with its position and default point of interest (POI) status.
 
@@ -36,22 +40,29 @@ class Building:
             position (Position): The position of the building in the simulated world.
             poi_status (POIStatus, optional): The point of interest (POI) status of the building. Defaults to None.
             config (BuildingConfig, optional): The configuration for the building. Defaults to None.
+            id (str, optional): The unique identifier for the building. Defaults to None.
         """
         if not isinstance(position, Position):
             raise TypeError("position must be a Position instance.")
 
         self.position: Position = position
 
+        if id is None:
+            self.id = uuid.uuid4().hex
+        else:
+            self.id = id
+
         if config is None:
-            config_loader = ConfigLoader("building_config.yaml")
-            config_loader.load_config()
-            config_data = config_loader.get_config()
-            self.config = BuildingConfig(**config_data)
+            self.config = ConfigLoader.load(
+                "building_config.yaml",
+                BuildingConfig
+            )
         else:
             if not isinstance(config, BuildingConfig):
                 raise TypeError("config must be a BuildingConfig instance.")
+
             self.config = config
-        
+
         if poi_status is None:
             self.poi_status: POIStatus = POIStatus()
         else:
@@ -74,7 +85,8 @@ class Building:
 
         if self.poi_status.is_poi:
             self.poi_status.n_civ = rng.randint(*self.config.n_civ_range)
-            self.poi_status.clear_time = rng.uniform(*self.config.clear_time_range)
+            self.poi_status.clear_time = rng.uniform(
+                *self.config.clear_time_range)
             self.poi_status.can_collapse = rng.random() < self.config.can_collapse_probability
 
     @classmethod

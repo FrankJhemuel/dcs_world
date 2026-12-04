@@ -10,8 +10,6 @@ from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 from dcs_world.system.model.robot_model import RobotModel
-from dcs_world.config.config_loader import ConfigLoader
-from dcs_world.world.map import MapConfig
 
 
 class MissionControl:

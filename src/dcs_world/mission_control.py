@@ -27,7 +27,7 @@ from dcs_world.geometry import Pose
 
 MISSION_CONTROL_FREQUENCY = 5.0  # Hz
 
-DEPLOYMENT_STAGGER_DELAY = 3.0  # seconds
+DEPLOYMENT_STAGGER_DELAY = 5.0  # seconds
 DEPLOYMENT_TIMEOUT = 30.0       # seconds
 
 DEPLOY_TOPIC = "base.deploy"

@@ -141,7 +141,7 @@ class Drone(Robot):
         self.task_status = TaskStatus.ASSIGNED
 
         # Begin task execution.
-        self.task_status = TaskStatus.IN_PROGRESS
+        self.task_status = TaskStatus.EXPLORING
         self._select_next_target()
 
         return ExplorationResponseMessage(
@@ -168,7 +168,7 @@ class Drone(Robot):
     def complete_current_target(self) -> None:
         """Mark the current target as reached and select the next one."""
 
-        if self.task_status != TaskStatus.IN_PROGRESS:
+        if self.task_status != TaskStatus.EXPLORING:
             raise RuntimeError("Drone is not currently exploring.")
 
         if self._current_target is None:
@@ -218,21 +218,20 @@ class Drone(Robot):
     # MAIN CONTROL LOOP
     # ========================================================
 
-    def run(self, dt: float) -> None:
+    def run(self, dt: float, obstacle_poses: list[Pose] | None = None) -> None:
         """Execute one control cycle."""
 
-        if self.task_status != TaskStatus.IN_PROGRESS:
-            return
+        if self.task_status == TaskStatus.EXPLORING:
+            self._execute_exploration(dt, obstacle_poses)
 
-        self._execute_exploration(dt)
 
     # ========================================================
     # EXPLORATION BEHAVIOR
     # ========================================================
 
-    def _execute_exploration(self, dt: float) -> None:
+    def _execute_exploration(self, dt: float, obstacle_poses: list[Pose] | None = None) -> None:
         """Execute one exploration control cycle."""
-
+        
         if self._current_target is None:
             self._complete_task()
             return
@@ -240,6 +239,7 @@ class Drone(Robot):
         cmd_vel = self.navigation_controller.compute_velocity(
             current_pose=self.pose,
             target_pose=self._current_target,
+            obstacle_poses=obstacle_poses,
         )
 
         self.move(cmd_vel, dt)

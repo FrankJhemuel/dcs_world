@@ -76,7 +76,7 @@ def create_box(name, position, size, color):
         0
     )
 
-    sim.setObjectAlias(handle, name)
+    sim.setObjectAlias(handle, name, 1)
     sim.setObjectPosition(handle, -1, position)
 
     sim.setShapeColor(
@@ -197,12 +197,13 @@ def visualize_buildings(world_map):
     for index, building in enumerate(world_map.buildings):
 
         position = building.position
+        id = building.id
 
         width = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
         depth = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
 
         handle = create_box(
-            f"GeneratedMap_Building_{index}",
+            id,
             [
                 position.x,
                 position.y,
@@ -217,8 +218,6 @@ def visualize_buildings(world_map):
         )
 
         color = [0.0, 1.0, 0.0] if building.poi_status.is_poi else [0.65, 0.65, 0.70]
-        
-        print(f"Building {index}: POI status = {building.poi_status.is_poi}, Color = {color}")
 
         sim.setShapeColor(
             handle,

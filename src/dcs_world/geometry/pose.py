@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from .vector3 import Vector3
 
+
 @dataclass
 class Pose:
     """_summary_
@@ -10,8 +11,16 @@ class Pose:
         yaw (float): The orientation of the pose in radians.
     """
     position: Vector3
-    orientation: Vector3  # Assuming orientation is represented as a Vector3 for roll, pitch, yaw
-    
+    # Assuming orientation is represented as a Vector3 for roll, pitch, yaw
+    orientation: Vector3
+
+    def __post_init__(self):
+        if isinstance(self.position, (tuple, list)):
+            self.position = Vector3(*self.position)
+
+        if isinstance(self.orientation, (tuple, list)):
+            self.orientation = Vector3(*self.orientation)
+
     @property
     def x(self) -> float:
         """Get the x-coordinate of the position.
@@ -47,7 +56,7 @@ class Pose:
             float: The yaw angle in radians.
         """
         return self.orientation.z
-    
+
     @x.setter
     def x(self, value: float) -> None:
         """Set the x-coordinate of the position.
@@ -56,7 +65,7 @@ class Pose:
             value (float): The new x-coordinate of the position.
         """
         self.position.x = value
-        
+
     @y.setter
     def y(self, value: float) -> None:
         """Set the y-coordinate of the position.
@@ -65,7 +74,7 @@ class Pose:
             value (float): The new y-coordinate of the position.
         """
         self.position.y = value
-    
+
     @z.setter
     def z(self, value: float) -> None:
         """Set the z-coordinate of the position.
@@ -74,7 +83,7 @@ class Pose:
             value (float): The new z-coordinate of the position.
         """
         self.position.z = value
-    
+
     @yaw.setter
     def yaw(self, value: float) -> None:
         """Set the yaw (rotation around the Z-axis) in the orientation.
@@ -83,7 +92,7 @@ class Pose:
             value (float): The new yaw angle in radians.
         """
         self.orientation.z = value
-    
+
     @classmethod
     def from_coordinates(cls, x: float = 0.0, y: float = 0.0, z: float = 0.0, yaw: float = 0.0) -> 'Pose':
         """Create a Pose instance from individual coordinates and yaw.
@@ -98,16 +107,17 @@ class Pose:
             Pose: A new instance of Pose with the specified position and orientation.
         """
         position = Vector3(x, y, z)
-        orientation = Vector3(0.0, 0.0, yaw)  # Assuming roll and pitch are zero
+        # Assuming roll and pitch are zero
+        orientation = Vector3(0.0, 0.0, yaw)
         return cls(position=position, orientation=orientation)
-    
+
     def copy(self) -> "Pose":
         """Create a copy of the current Pose instance.
 
         Returns:
             Pose: A new instance of Pose with the same position and orientation as the current instance.
         """
-        
+
         return Pose(
             position=self.position.copy(),
             orientation=self.orientation.copy(),

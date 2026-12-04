@@ -1,0 +1,10 @@
+max_speed: 1.0
+max_vertical_speed: 0.5
+max_yaw_rate: 1.0
+kp_position: 1.0
+kp_yaw: 1.0
+position_tolerance: 0.1
+altitude_tolerance: 0.1
+yaw_tolerance: 0.1
+influence_distance: 1.0
+repulsion_gain: 0.2
