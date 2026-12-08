@@ -4,6 +4,7 @@ from dcs_world.geometry import Pose
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.communication.messages import (
     POIMessage,
+    RobotReturnCompletedMessage,
     RobotStatusMessage,
     RobotActivationMessage,
     RobotDeactivationMessage,
@@ -33,6 +34,7 @@ EXPLORATION_REQUEST_TOPIC_EXT = "explore.request"
 EXPLORATION_RESPONSE_TOPIC_EXT = "explore.response"
 STATUS_TOPIC_EXT = "status"
 POI_DETECTION_TOPIC_EXT = "poi"
+RETURN_COMPLETED_TOPIC_EXT = "return.completed"
 
 # ============================================================
 # CALLBACKS
@@ -172,8 +174,11 @@ def initialize_pubsub():
 
     # Point of interest detections
     self.poi_detection_pub = Publisher(
-        topic=f"{self.drone.id}.{POI_DETECTION_TOPIC_EXT}",
-        handshake=True,
+        topic=f"{self.drone.id}.{POI_DETECTION_TOPIC_EXT}"
+    )
+
+    self.return_pub = Publisher(
+        topic=f"{self.drone.id}.{RETURN_COMPLETED_TOPIC_EXT}"
     )
 
     # --------------------------------------------------------
@@ -191,6 +196,7 @@ def initialize_pubsub():
         self.status_pub,
         self.exploration_response_pub,
         self.poi_detection_pub,
+        self.return_pub,
     ]
 
 
@@ -233,8 +239,8 @@ def publish_poi_detection():
             building_id=building_id,
         )
         self.poi_detection_pub.publish(poi_message)
-        print(
-            f"[Drone] Detected POI: {building_id} at time {poi_message.timestamp}")
+        # print(
+        #     f"[Drone] Detected POI: {building_id} at time {poi_message.timestamp}")
 
 
 def cleanup_pubsub():
@@ -285,6 +291,7 @@ def detect_objects():
             x=relative_point[0],
             y=relative_point[1],
             z=relative_point[2],
+            yaw=0.0  # Orientation is not relevant for obstacles
         )
 
         self.obstacles.append(obstacle_pose)
@@ -379,7 +386,6 @@ def sysCall_init():
         id=str(robot_id),
         init_pose=init_pose,
         init_soc=100.0,
-        config=Drone.DEFAULT_CONFIG,
     )
 
     self.dt = sim.getSimulationTimeStep()
@@ -418,6 +424,12 @@ def sysCall_actuation():
     # Execute autonomous behavior
     self.drone.run(self.dt,
                    obstacle_poses=self.obstacles)
+
+    if self.drone.return_completed:
+        self.return_pub.publish(
+            RobotReturnCompletedMessage(id=self.drone.id)
+        )
+        self.drone.return_completed = False
 
     # Publish task lifecycle events
     publish_pending_task_response()

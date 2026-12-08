@@ -3,6 +3,7 @@ from enum import Enum, auto
 class TaskStatus(Enum):
     IDLE = auto()
     ASSIGNED = auto()
-    EXPLORING = auto()
+    EXECUTING = auto()
+    PAUSED = auto()
     COMPLETED = auto()
     FAILED = auto()

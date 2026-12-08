@@ -13,12 +13,14 @@ from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
     POIMessage,
+    RobotManagementStatus,
     RobotStatusMessage,
     RobotDeploymentMessage,
     RobotStorageMessage,
     RobotManagementResponseMessage,
     ExplorationTaskMessage,
     ExplorationResponseMessage,
+    RobotReturnCompletedMessage,
 )
 
 from dcs_world.geometry import Pose
@@ -37,6 +39,8 @@ STORE_TOPIC = "base.store"
 
 DEPLOY_RESPONSE_TOPIC = "base.deploy.response"
 STORE_RESPONSE_TOPIC = "base.store.response"
+
+RETURN_COMPLETED_TOPIC = "drone_*.return.completed"
 
 ROBOT_STATUS_TOPIC = "*.status"
 EXPLORATION_RESPONSE_TOPIC = "drone_*.explore.response"
@@ -89,7 +93,6 @@ def on_robot_status(msg: RobotStatusMessage):
 
 # Deployment callbacks
 
-
 def on_deployment_response(msg: RobotManagementResponseMessage):
     """Process deployment responses received from the base."""
 
@@ -104,7 +107,6 @@ def on_deployment_response(msg: RobotManagementResponseMessage):
 
 # Storage callbacks
 
-
 def on_storage_response(msg: RobotManagementResponseMessage):
     """Process storage responses received from the base."""
 
@@ -116,9 +118,20 @@ def on_storage_response(msg: RobotManagementResponseMessage):
 
     if msg.reason:
         print(f"[MissionControl] Reason: {msg.reason}")
+        
+    if msg.status == RobotManagementStatus.SUCCEEDED:
+
+        drone = mission_control.get_drone(msg.id)
+
+        if drone is not None:
+            drone.deployment_state = DeploymentState.STORED
+            drone.status = RobotStatus.IDLE
+
+        print(
+            f"[MissionControl] {msg.id} is now marked as stored."
+        )
 
 # Exploration callbacks
-
 
 def on_exploration_response(msg: ExplorationResponseMessage):
     """Process exploration task responses received from a drone."""
@@ -135,7 +148,6 @@ def on_exploration_response(msg: ExplorationResponseMessage):
 
 # POI callbacks
 
-
 def on_poi_message(msg: 'POIMessage'):
     """Process incoming POI messages from drones."""
 
@@ -145,6 +157,17 @@ def on_poi_message(msg: 'POIMessage'):
 
     mission_control.register_poi(poi_model)
 
+# Return completed callbacks
+
+def on_return_completed(msg: RobotReturnCompletedMessage):
+    """Process a drone return-completed event."""
+
+    print(
+        f"\n[MissionControl] {msg.id} has returned to base."
+    )
+
+    request_storage(msg.id)
+    
 # * ============================================================
 # * COMMUNICATION
 # * ============================================================
@@ -200,6 +223,12 @@ def initialize_pubsub():
         message_type=POIMessage,
         callback=on_poi_message,
     )
+    
+    return_completed_sub = Subscriber(
+        topic=RETURN_COMPLETED_TOPIC,
+        message_type=RobotReturnCompletedMessage,
+        callback=on_return_completed,
+    )
 
     # --------------------------------------------------------
     # Publishers
@@ -223,6 +252,7 @@ def initialize_pubsub():
         storage_response_sub,
         exploration_response_sub,
         poi_sub,
+        return_completed_sub,
     ])
 
     publishers.extend([

@@ -1,10 +1,30 @@
+from dataclasses import dataclass
 import numpy as np
 import uuid
 
 from dcs_world.geometry import Pose, Twist, Vector3
 from dcs_world.robot.utils.task_status import TaskStatus
-from .utils import RobotStatus, RobotConfig, DeploymentState
+from .utils import RobotStatus, DeploymentState
+from dcs_world.config.config_loader import ConfigLoader
 
+@dataclass
+class RobotConfig:
+    """Store the configuration parameters of a robot.
+
+    Attributes:
+        id (str): Unique identifier of the robot.
+        max_speed (float): Maximum allowed speed of the robot.
+        max_accel (float): Maximum allowed acceleration of the robot.
+    """
+    
+    max_speed: float = 1.0
+    max_accel: float = 0.5
+    charge_use_rate_per_meter: float = 0.1  # Default charge use rate per meter traveled
+    
+    battery_reserve: float = 15.0  # Default battery reserve percentage
+    return_safety_factor: float = 1.3  # Default safety factor for return
+    battery_charge_rate: float = 0.5  # Default battery charge rate per second
+    charge_use_rate_per_second_idling: float = 0.05  # Default charge use rate per second when idling
 
 class Robot():
     """Represent an abstract robot in the simulated world.
@@ -14,13 +34,7 @@ class Robot():
         status (RobotStatus): Current operational status of the robot.
         config (RobotConfig): Configuration parameters of the robot.
     """
-
-    DEFAULT_CONFIG = RobotConfig(
-        max_speed=0.1,
-        max_accel=0.5,
-        charge_use_rate_per_meter=0.1,
-    )
-
+    
     ROBOT_TYPE = "Robot"  # Default robot type; subclasses should override this
 
     def __init__(
@@ -28,7 +42,8 @@ class Robot():
         id: str | None = None,
         init_pose: Pose | None = None,
         init_soc: float = 100.0,
-        config: RobotConfig = DEFAULT_CONFIG,
+        base_location: Pose | None = None,
+        config: RobotConfig | None = None,
     ) -> None:
         """Initialize the robot's state and configuration.
 
@@ -93,8 +108,10 @@ class Robot():
             self._pose = init_pose
 
         self.soc = float(init_soc)
+        
         self.status = RobotStatus.IDLE
         self.task_status = TaskStatus.IDLE
+        
         self.deployment_state = DeploymentState.STORED
 
         self._velocity = Twist(
@@ -103,7 +120,25 @@ class Robot():
         )  # [vx, vy, omega] in m/s and rad/s
 
         # Store configuration
-        self.config = config
+        if config is None:
+            raise ValueError("Robot configuration must be provided.")
+        else:
+            if not isinstance(config, RobotConfig):
+                raise TypeError("config must be a RobotConfig instance.")
+
+            self.config = config
+
+        # Base location
+        self.base_location = (
+            base_location.copy()
+            if base_location is not None
+            else Pose.from_coordinates(x=0.0, y=0.0, z=0.0, yaw=0.0)
+        )
+
+        # Battery management
+        self.battery_reserve = self.config.battery_reserve
+        self.return_safety_factor = self.config.return_safety_factor
+        self.max_battery_distance = 100.0 / self.use_rate
 
         self.observations: list[dict] = []
 
@@ -116,7 +151,7 @@ class Robot():
         self.observations.clear()
 
     # * ============= PROPERTIES =============
-
+    
     @property
     def pose(self) -> Pose:
         """Return a copy of the robot's current pose.
@@ -192,9 +227,33 @@ class Robot():
         """
         return self.config.charge_use_rate_per_meter
 
-    # * ===============
-    # * === METHODS ===
-    # * ===============
+    @property
+    def distance_to_base(self) -> float:
+        return (
+            self.pose.position - self.base_location.position
+        ).magnitude
+
+
+    @property
+    def required_return_battery(self) -> float:
+        """Estimate the battery required to return to base."""
+
+        return min(
+            100.0,
+            self.distance_to_base
+            * self.use_rate
+            * self.return_safety_factor
+            + self.battery_reserve,
+        )
+
+
+    @property
+    def should_return_to_base(self) -> bool:
+        return self.soc <= self.required_return_battery
+
+    # * ========================================
+    # * METHODS 
+    # * ========================================
 
     # * ============= PHYSICS =============
 
@@ -277,3 +336,19 @@ class Robot():
         self.deployment_state = DeploymentState.STORED
         self.status = RobotStatus.IDLE
         return True
+
+    # * ============= BATTERY =============
+    def deplete_battery(self, dist: float) -> None:
+        """Deplete battery based on distance traveled."""
+
+        consumption = dist * self.use_rate
+        self.soc = max(0.0, self.soc - consumption)
+
+
+    def charge_battery(self, dt: float) -> None:
+        """Charge the battery over a time interval."""
+
+        self.soc = min(
+            100.0,
+            self.soc + self.config.battery_charge_rate * dt,
+        )

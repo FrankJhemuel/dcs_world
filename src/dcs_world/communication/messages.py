@@ -83,7 +83,10 @@ class RobotManagementResponseMessage:
     status: RobotManagementStatus
     reason: str = ""
 
-
+@dataclass
+class RobotReturnCompletedMessage:
+    id: str
+    
 @dataclass
 class RobotStatusMessage:
     """Represent the status of a robot."""

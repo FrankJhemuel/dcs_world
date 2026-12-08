@@ -29,7 +29,6 @@ STORE_TOPIC = "base.store"
 DEPLOY_RESPONSE_TOPIC = "base.deploy.response"
 STORE_RESPONSE_TOPIC = "base.store.response"
 
-
 # ============================================================
 # INITIALIZATION
 # ============================================================
@@ -430,10 +429,7 @@ def on_store(message: RobotStorageMessage):
             drone_handle
         )
 
-        if (
-            current_properties
-            & sim.modelproperty_not_visible
-        ):
+        if current_properties & sim.modelproperty_not_visible:
             raise ValueError(
                 f"{id} is already stored."
             )

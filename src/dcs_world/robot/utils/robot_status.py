@@ -6,7 +6,7 @@ class RobotStatus(Enum):
     IDLE = auto()
     CHARGING = auto()
     EXECUTING = auto()
-    MOVING = auto()
+    RETURNING = auto()
     ERROR = auto()
 
     # Drone-specific states

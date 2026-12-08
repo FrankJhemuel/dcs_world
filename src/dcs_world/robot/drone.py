@@ -1,14 +1,16 @@
 from collections import deque
 
+from dcs_world.config.config_loader import ConfigLoader
 from dcs_world.geometry.pose import Pose
 from dcs_world.communication.messages import (
     ExplorationTaskMessage,
     ExplorationResponseMessage,
     ExplorationResponseStatus,
 )
+from dcs_world.geometry.twist import Twist
+from dcs_world.robot.utils.robot_status import RobotStatus
 
-from .robot import Robot
-from .utils import RobotConfig
+from .robot import Robot, RobotConfig
 from .utils.task_status import TaskStatus
 from .navigation.navigation_controller import NavigationController
 
@@ -25,13 +27,23 @@ class Drone(Robot):
         id: str | None = None,
         init_pose: Pose | None = None,
         init_soc: float = 100.0,
-        config: RobotConfig = Robot.DEFAULT_CONFIG,
+        base_location: Pose | None = None,
+        config: RobotConfig | None = None,
     ):
+        if config is None:
+            _config = ConfigLoader.load(
+                "drone_config.yaml",
+                RobotConfig
+            )
+        else:
+            _config = config
+
         super().__init__(
             id=id,
             init_pose=init_pose,
             init_soc=init_soc,
-            config=config,
+            base_location=base_location,
+            config=_config,
         )
 
         # Navigation
@@ -44,11 +56,38 @@ class Drone(Robot):
 
         # Task management
         self._current_task_id: str | None = None
-        self._pending_task_responses: deque[ExplorationResponseMessage] = deque()
+        self._pending_task_responses: deque[ExplorationResponseMessage] = deque(
+        )
+
+        # Flag to indicate if the drone has completed its return to base
+        self.return_completed: bool = False
+        
+        self.base_location.z = self.pose.z  # Ensure the base height is set correctly
 
     # ========================================================
     # PROPERTIES
     # ========================================================
+
+    @property
+    def distance_to_base(self) -> float:
+        return (self.pose.position - self.base_location.position).magnitude
+
+    @property
+    def required_return_battery(self) -> float:
+        """Estimate the battery required to return to base."""
+
+        distance = self.distance_to_base
+
+        return (
+            distance
+            * self.config.charge_use_rate_per_meter
+            * self.return_safety_factor
+            + self.battery_reserve
+        )
+
+    @property
+    def should_return_to_base(self) -> bool:
+        return self.soc <= self.required_return_battery
 
     @property
     def current_target(self) -> Pose | None:
@@ -141,7 +180,9 @@ class Drone(Robot):
         self.task_status = TaskStatus.ASSIGNED
 
         # Begin task execution.
-        self.task_status = TaskStatus.EXPLORING
+        self.task_status = TaskStatus.EXECUTING
+        self.status = RobotStatus.EXECUTING
+
         self._select_next_target()
 
         return ExplorationResponseMessage(
@@ -165,11 +206,11 @@ class Drone(Robot):
 
         self._current_target = self._targets.popleft()
 
-    def complete_current_target(self) -> None:
+    def _complete_current_target(self) -> None:
         """Mark the current target as reached and select the next one."""
 
-        if self.task_status != TaskStatus.EXPLORING:
-            raise RuntimeError("Drone is not currently exploring.")
+        if self.task_status != TaskStatus.EXECUTING:
+            raise RuntimeError("Drone is not currently executing a task.")
 
         if self._current_target is None:
             raise RuntimeError("No active exploration target.")
@@ -190,6 +231,7 @@ class Drone(Robot):
 
         self._current_task_id = None
         self.task_status = TaskStatus.COMPLETED
+        self.status = RobotStatus.IDLE
 
     def _fail_task(self, reason: str) -> None:
         """Mark the current task as failed and queue a response."""
@@ -218,12 +260,43 @@ class Drone(Robot):
     # MAIN CONTROL LOOP
     # ========================================================
 
-    def run(self, dt: float, obstacle_poses: list[Pose] | None = None) -> None:
+    def run(
+        self,
+        dt: float,
+        obstacle_poses: list[Pose] | None = None,
+    ) -> None:
         """Execute one control cycle."""
 
-        if self.task_status == TaskStatus.EXPLORING:
+        last_pose = self.pose.copy()
+
+        # Check whether the drone needs to return.
+        if (
+            self.status == RobotStatus.EXECUTING
+            and self.should_return_to_base
+        ):
+            self.status = RobotStatus.RETURNING
+            self.task_status = TaskStatus.PAUSED
+            
+            print(f"\n[Mission Control] Drone {self.id} is returning to base due to low battery.")
+            print(f"[Mission Control] Current SOC: {self.soc:.2f}%, Required for return: {self.required_return_battery:.2f}%\n")
+
+        # Execute operational behavior.
+        if self.status == RobotStatus.EXECUTING:
             self._execute_exploration(dt, obstacle_poses)
 
+        elif self.status == RobotStatus.RETURNING:
+            self._execute_return(dt)
+
+        elif self.status == RobotStatus.CHARGING:
+            self._execute_charging(dt)
+
+        # Update battery consumption.
+        if self.status in (
+            RobotStatus.EXECUTING,
+            RobotStatus.RETURNING,
+        ):
+            delta_pose = self.pose - last_pose
+            self.deplete_battery(delta_pose.position.magnitude)
 
     # ========================================================
     # EXPLORATION BEHAVIOR
@@ -231,7 +304,7 @@ class Drone(Robot):
 
     def _execute_exploration(self, dt: float, obstacle_poses: list[Pose] | None = None) -> None:
         """Execute one exploration control cycle."""
-        
+
         if self._current_target is None:
             self._complete_task()
             return
@@ -248,13 +321,44 @@ class Drone(Robot):
             current_pose=self.pose,
             target_pose=self._current_target,
         ):
-            self.complete_current_target()
+            self._complete_current_target()
 
     # ========================================================
     # RETURN-TO-BASE BEHAVIOR
     # ========================================================
 
     def _execute_return(self, dt: float) -> None:
-        """Execute one return-to-base control cycle."""
-        # To be implemented.
-        pass
+        """Navigate back to the base."""
+
+        if self.navigation_controller.is_goal_reached(
+            current_pose=self.pose,
+            target_pose=self.base_location
+        ):
+            self.move(Twist(linear=(0.0, 0.0, 0.0),
+                      angular=(0.0, 0.0, 0.0)), dt)
+            self.status = RobotStatus.CHARGING
+            self.return_completed = True
+            return
+
+        cmd_vel = self.navigation_controller.compute_velocity(
+            current_pose=self.pose,
+            target_pose=self.base_location
+        )
+
+        self.move(cmd_vel, dt)
+
+    # ========================================================
+    # CHARGING BEHAVIOR
+    # ========================================================
+
+    def _execute_charging(self, dt: float) -> None:
+        """Charge the drone and resume its previous task when ready."""
+
+        self.charge_battery(dt)
+
+        if self.soc >= 100.0:
+            if self.task_status == TaskStatus.PAUSED:
+                self.task_status = TaskStatus.EXECUTING
+                self.status = RobotStatus.EXECUTING
+            else:
+                self.status = RobotStatus.IDLE

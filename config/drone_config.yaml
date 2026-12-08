@@ -1,0 +1,8 @@
+max_speed: 0.1
+max_accel: 0.5
+charge_use_rate_per_meter: 0.1
+
+battery_reserve: 10.0  
+return_safety_factor: 1.1
+battery_charge_rate: 2.0
+charge_use_rate_per_second_idling: 0.1

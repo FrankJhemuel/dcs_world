@@ -94,7 +94,7 @@ class Pose:
         self.orientation.z = value
 
     @classmethod
-    def from_coordinates(cls, x: float = 0.0, y: float = 0.0, z: float = 0.0, yaw: float = 0.0) -> 'Pose':
+    def from_coordinates(cls, x: float, y: float, z: float, yaw: float) -> 'Pose':
         """Create a Pose instance from individual coordinates and yaw.
 
         Args:
@@ -121,4 +121,14 @@ class Pose:
         return Pose(
             position=self.position.copy(),
             orientation=self.orientation.copy(),
+        )
+
+    # Operations
+    def __sub__(self, other: "Pose") -> "Pose":
+        if not isinstance(other, Pose):
+            return NotImplemented
+
+        return Pose(
+            position=self.position - other.position,
+            orientation=self.orientation - other.orientation
         )
