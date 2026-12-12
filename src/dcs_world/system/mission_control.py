@@ -50,7 +50,7 @@ class MissionControl:
         # ============================================================
 
         self.civilians: list[CivilianModel] = []
-        self.obstacles: list[ObstacleModel] = []
+        self.obstacles: dict[str, ObstacleModel] = {}
         self.pois: dict[str, POIModel] = {}
 
     # ================================================================
@@ -71,6 +71,19 @@ class MissionControl:
         """Return all registered points of interest."""
 
         return self.pois
+
+    @property
+    def obstacle_positions(self) -> list[Position]:
+        """Return the map positions of all registered obstacles.
+
+        Ready to hand to PathPlanner.add_obstacle when planning ground robot
+        routes.
+        """
+
+        return [
+            self.map.get_obstacle_by_id(obstacle_id).position
+            for obstacle_id in self.obstacles
+        ]
 
     # ===============================================================
     # ROBOT MANAGEMENT - TASKS
@@ -281,6 +294,19 @@ class MissionControl:
             return
 
         self.pois[poi_model.building_id] = poi_model
+
+    # ---------------------------------------------------------------
+    # OBSTACLE HANDLING
+    # ---------------------------------------------------------------
+
+    def register_obstacle(self, obstacle_model: ObstacleModel) -> None:
+        """Register a detected obstacle (one entry per map obstacle)."""
+
+        if self.map.get_obstacle_by_id(obstacle_model.obstacle_id) is None:
+            raise ValueError(
+                f"No obstacle found with ID '{obstacle_model.obstacle_id}'.")
+
+        self.obstacles[obstacle_model.obstacle_id] = obstacle_model
 
     # --------------------------------------------------------------
     # MONITORING
@@ -527,18 +553,23 @@ class MissionControl:
     # ENVIRONMENT MODEL - OBSTACLES
     # ================================================================
 
-    def add_obstacle(self, position: Position) -> None:
-        """Register an obstacle at the specified position."""
+    def add_obstacle(self, position: Position, robot_id: str = "") -> None:
+        """Register the map obstacle at the given position."""
 
         if not isinstance(position, Position):
             raise TypeError("Expected a Position instance.")
 
-        if any(obstacle.position == position for obstacle in self.obstacles):
-            return
+        obstacle = self.map.get_obstacle(position)
 
-        self.obstacles.append(
-            ObstacleModel(timestamp=time.time(), position=position)
-        )
+        if obstacle is None:
+            raise ValueError("No obstacle found at the specified position.")
+
+        if obstacle.id not in self.obstacles:
+            self.obstacles[obstacle.id] = ObstacleModel(
+                timestamp=time.time(),
+                id=robot_id,
+                obstacle_id=obstacle.id,
+            )
 
     # ================================================================
     # UTILITIES - VALIDATION

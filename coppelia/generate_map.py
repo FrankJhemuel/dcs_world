@@ -241,12 +241,12 @@ def visualize_buildings(world_map):
 def visualize_obstacles(world_map):
     """Visualize obstacles standing above the road surface."""
 
-    for index, obstacle in enumerate(world_map.obstacles):
+    for obstacle in world_map.obstacles:
         create_box(
-            f"GeneratedMap_Obstacle_{index}",
+            obstacle.id,
             [
-                obstacle.x,
-                obstacle.y,
+                obstacle.position.x,
+                obstacle.position.y,
                 GROUND_HEIGHT / 2
                 + ROAD_HEIGHT
                 + ROAD_CLEARANCE

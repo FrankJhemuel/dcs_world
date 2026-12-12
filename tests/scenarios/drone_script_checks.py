@@ -11,6 +11,9 @@ Covers the heap/stall fixes and the obstacle detection pipeline:
   auto-handled sensors and computes only explicitly handled ones, reports
   POIs only within DETECTION_RANGE, keeps surface normals, merges repeated
   points and forgets them after OBSTACLE_MEMORY;
+- the downward sensor records ground obstacles (not roofs or the drone's own
+  body) as obstacle detections, reported once per obstacle, and roofs as
+  POI detections;
 - cleanup closes sockets and re-attaches (or removes) the detached target.
 
 Sockets connect to the broker endpoints but no broker is needed.
@@ -105,6 +108,31 @@ sim.t += 0.2
 drone_script["detect_objects"]()
 check("all points forgotten once out of view long enough", len(state.obstacles) == 0, len(state.obstacles))
 
+# Downward sensor: ground obstacle detections
+sim.t += 0.1
+sim.hits = {15: hit(23, 0.4)}
+drone_script["detect_objects"]()
+check("a ground obstacle below is recorded as an obstacle detection",
+      state.detected_obstacles == {"obstacle_1"}, state.detected_obstacles)
+check("below_distance is still set for a ground obstacle",
+      state.drone.below_distance == 0.4, state.drone.below_distance)
+check("downward hits are not added to the obstacle points", len(state.obstacles) == 0, len(state.obstacles))
+
+for handle, what in ((22, "a roof"), (5, "the drone's own body")):
+    sim.t += 0.1
+    sim.hits = {15: hit(handle, 0.4)}
+    drone_script["detect_objects"]()
+    check(f"{what} below is not an obstacle detection",
+          state.detected_obstacles == set(), state.detected_obstacles)
+
+sim.t += 0.1
+sim.hits = {15: hit(22, 0.6)}
+drone_script["detect_objects"]()
+check("a roof below counts as a POI detection (no DETECTION_RANGE limit)",
+      state.detected_buildings == {"building_3"}, state.detected_buildings)
+
+sim.hits = {}
+
 # ------------------------------------------------------------------
 # Active flight: task reply, status rate, POI reporting
 # ------------------------------------------------------------------
@@ -124,13 +152,23 @@ for _ in range(100):
 check("active drone publishes status at ~5 Hz", 18 <= count(".status") <= 26, count(".status"))
 check("a continuously detected building is reported once", count(".poi") == 1, count(".poi"))
 
+published.clear()
+for _ in range(20):
+    sim.t += 0.05
+    state.detected_obstacles = {"obstacle_1"}  # continuously detected
+    drone_script["sysCall_actuation"]()
+
+check("a continuously detected ground obstacle is reported once",
+      count(".obstacle") == 1, count(".obstacle"))
+
 # ------------------------------------------------------------------
 # Cleanup
 # ------------------------------------------------------------------
 
 drone_script["sysCall_cleanup"]()
 check("sockets are closed on cleanup",
-      all(p.socket is None for p in (state.status_pub, state.poi_detection_pub)))
+      all(p.socket is None for p in
+          (state.status_pub, state.poi_detection_pub, state.obstacle_detection_pub)))
 check("target is re-attached to the drone when the drone still exists", sim.parent.get(2) == 1)
 
 sim.handles = {2}

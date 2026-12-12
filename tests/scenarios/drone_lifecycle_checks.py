@@ -9,7 +9,9 @@ Covers:
   to its real base (not the origin), then switches to CHARGING;
 - a stored drone charges to 100 % and becomes IDLE;
 - storing a drone mid-task reports the task as FAILED;
-- PathPlanner (A*, blocked roads), default Robot pose, GroundRobot import,
+- a completed exploration reports COMPLETED, then the drone flies back to
+  its base, starts CHARGING and signals return completion;
+- PathPlanner (A*, blocked roads, obstacle tolerance), default Robot pose, GroundRobot import,
   Twist.copy independence, and that both mission control modules import.
 """
 
@@ -92,6 +94,34 @@ check("storing mid-task reports FAILED",
       response and response.reason)
 
 # ------------------------------------------------------------------
+# Return to base after a completed exploration
+# ------------------------------------------------------------------
+
+drone = Drone(id="drone_2", init_pose=base, init_soc=100.0, base_location=base)
+drone.deployment_state = DeploymentState.DEPLOYED
+drone.assign_exploration(ExplorationTaskMessage("t3", [
+    Pose.from_coordinates(7, 5, 1, 0),
+    Pose.from_coordinates(7, 7, 1, 0),
+]))
+
+responses, returning_seen, steps = [], False, 0
+while drone.status != RobotStatus.CHARGING and steps < 20000:
+    drone.run(0.05)
+    steps += 1
+    returning_seen |= drone.status == RobotStatus.RETURNING
+    while (r := drone.consume_exploration_response()) is not None:
+        responses.append(r)
+
+check("completed exploration reports COMPLETED",
+      [r.status.name for r in responses] == ["COMPLETED"],
+      [(r.status.name, r.reason) for r in responses])
+check("drone returns to base after the last waypoint", returning_seen)
+check("drone is back at its base, charging, with return completion signalled",
+      abs(drone.pose.x - 5) < 0.2 and abs(drone.pose.y - 5) < 0.2
+      and drone.status == RobotStatus.CHARGING and drone.return_completed,
+      (round(drone.pose.x, 2), round(drone.pose.y, 2), drone.status.name))
+
+# ------------------------------------------------------------------
 # Smaller fixes
 # ------------------------------------------------------------------
 
@@ -109,6 +139,16 @@ check("PathPlanner finds a shortest road path", path is not None and len(path) =
 planner.add_obstacle(Position(1.0, 0.0))
 check("PathPlanner detects a blocked road",
       planner.is_road_blocked(Position(0.0, 0.0), Position(2.0, 0.0)))
+
+planner = PathPlanner(world_map.road_network)
+planner.add_obstacle(Position(1.0, 2.2))  # 0.2 m off the road's centre line
+check("an obstacle off the centre line (within tolerance) blocks its road",
+      planner.is_road_blocked(Position(0.0, 2.0), Position(2.0, 2.0)))
+
+planner = PathPlanner(world_map.road_network)
+planner.add_obstacle(Position(0.4, 0.1))  # on road (0,0)-(2,0), 0.4 m from the corner
+check("an obstacle near an intersection does not block the crossing road",
+      not planner.is_road_blocked(Position(0.0, 0.0), Position(0.0, 2.0)))
 
 check("GroundRobot can be created", GroundRobot(id="g").ROBOT_TYPE == "GroundRobot")
 

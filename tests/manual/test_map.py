@@ -32,8 +32,8 @@ def get_map_snapshot(world_map: Map) -> dict:
         ],
         "obstacles": [
             (
-                obstacle.x,
-                obstacle.y,
+                obstacle.position.x,
+                obstacle.position.y,
             )
             for obstacle in world_map.obstacles
         ],

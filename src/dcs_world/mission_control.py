@@ -5,6 +5,7 @@ import queue
 
 from dcs_world.robot.utils.robot_status import RobotStatus
 from dcs_world.system import MissionControl
+from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.system.model.robot_model import RobotModel
 from dcs_world.system.model.robot_model import DeploymentState
@@ -13,6 +14,7 @@ from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
     MonitoringResponseMessage,
+    ObstacleMessage,
     POIMessage,
     RobotManagementStatus,
     RobotStatusMessage,
@@ -49,6 +51,7 @@ EXPLORATION_RESPONSE_TOPIC = "drone_*.explore.response"
 MONITORING_RESPONSE_TOPIC = "drone_*.monitor.response"
 
 POI_DETECTION_TOPIC = "drone_*.poi"
+OBSTACLE_DETECTION_TOPIC = "drone_*.obstacle"
 
 # * ============================================================
 # * GLOBAL VARIABLES
@@ -180,6 +183,20 @@ def on_poi_message(msg: 'POIMessage'):
 
     mission_control.register_poi(poi_model)
 
+# Obstacle callbacks
+
+
+def on_obstacle_message(msg: ObstacleMessage):
+    """Process incoming obstacle detections from drones."""
+
+    obstacle_model = ObstacleModel.from_status_message(msg)
+
+    try:
+        mission_control.register_obstacle(obstacle_model)
+
+    except ValueError as error:
+        print(f"[MissionControl] Ignored obstacle detection: {error}")
+
 # Return completed callbacks
 
 
@@ -249,6 +266,12 @@ def initialize_pubsub():
         callback=on_poi_message,
     )
 
+    obstacle_sub = Subscriber(
+        topic=OBSTACLE_DETECTION_TOPIC,
+        message_type=ObstacleMessage,
+        callback=on_obstacle_message,
+    )
+
     return_completed_sub = Subscriber(
         topic=RETURN_COMPLETED_TOPIC,
         message_type=RobotReturnCompletedMessage,
@@ -283,6 +306,7 @@ def initialize_pubsub():
         storage_response_sub,
         exploration_response_sub,
         poi_sub,
+        obstacle_sub,
         return_completed_sub,
         monitoring_response_sub,
     ])
@@ -777,6 +801,35 @@ def display_pois():
 
     print("=====================================\n")
 
+# Obstacle information
+
+
+def display_obstacles():
+    """Display all obstacles detected so far."""
+
+    obstacles = mission_control.obstacles
+
+    print("\n========== DETECTED OBSTACLES ==========")
+
+    if not obstacles:
+        print("No obstacles detected.")
+        return
+
+    for obstacle_id, detection in obstacles.items():
+        obstacle = mission_control.map.get_obstacle_by_id(obstacle_id)
+
+        print(
+            f"Obstacle ID: {obstacle.id} | "
+            f"Position: ({obstacle.position.x:.2f}, {obstacle.position.y:.2f}) | "
+            f"Last detected by robot id: {detection.id}"
+        )
+
+    print(
+        f"{len(obstacles)} of {len(mission_control.map.obstacles)} "
+        f"map obstacles detected."
+    )
+    print("========================================\n")
+
 # Manual exploration menu
 
 
@@ -1035,6 +1088,7 @@ def display_menu():
     print("5. Plan and assign exploration mission")
     print("6. List registered points of interest (POIs)")
     print("7. Plan and assign monitoring mission")
+    print("8. List detected obstacles")
     print("0. Exit")
     print("========================================")
 
@@ -1106,6 +1160,10 @@ def menu_input_loop():
         elif choice == "7":
 
             menu_plan_monitoring()
+
+        elif choice == "8":
+
+            display_obstacles()
 
         else:
             print("[MissionControl] Invalid option.")

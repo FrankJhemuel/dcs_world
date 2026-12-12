@@ -9,9 +9,20 @@ from dcs_world.infrastructure import RoadNetwork
 class PathPlanner:
     """Plan paths through a road network using A*."""
 
-    def __init__(self, road_network: RoadNetwork):
+    def __init__(self, road_network: RoadNetwork, tolerance: float = 0.3):
+        """
+        Args:
+            road_network: The roads to plan on.
+            tolerance: How far (m) an obstacle may be from a road's centre
+                line and still block it. Obstacles always stand on a road, so
+                their position need not be exact: a point sensed on a 0.5 m
+                obstacle is at most 0.25 m off the centre line. Obstacles sit
+                20-80 % along a 2 m segment (at least 0.4 m from either
+                intersection), so 0.3 m never blocks the crossing road.
+        """
         self.obstacles: list[Position] = []
         self.road_network = road_network
+        self.tolerance = tolerance
 
     @staticmethod
     def distance(a: Position, b: Position) -> float:
@@ -27,9 +38,9 @@ class PathPlanner:
         self.obstacles.remove(obstacle)
 
     def is_road_blocked(self, start: Position, end: Position) -> bool:
-        """Check whether an obstacle lies between two road intersections."""
+        """Check whether an obstacle lies on the road between two intersections."""
         return any(
-            self._is_between(obstacle, start, end)
+            self._is_between(obstacle, start, end, self.tolerance)
             for obstacle in self.obstacles
         )
 
@@ -38,23 +49,31 @@ class PathPlanner:
         obstacle: Position,
         start: Position,
         end: Position,
+        tolerance: float = 1e-6,
     ) -> bool:
-        """Check whether an obstacle lies on the segment between two positions."""
+        """Check whether an obstacle lies on the segment between two positions.
+
+        The obstacle counts if it is within `tolerance` of the segment's line
+        and its projection falls strictly between the endpoints.
+        """
         dx = end.x - start.x
         dy = end.y - start.y
 
         ox = obstacle.x - start.x
         oy = obstacle.y - start.y
 
-        # Check whether the obstacle lies on the same line as the road.
-        cross_product = dx * oy - dy * ox
+        length_squared = dx * dx + dy * dy
 
-        if not math.isclose(cross_product, 0.0, abs_tol=1e-6):
+        if length_squared == 0.0:
+            return False
+
+        # Distance from the obstacle to the road's centre line.
+        cross_product = dx * oy - dy * ox
+        if abs(cross_product) / math.sqrt(length_squared) > tolerance:
             return False
 
         # Check whether the obstacle lies strictly between the endpoints.
         dot_product = ox * dx + oy * dy
-        length_squared = dx * dx + dy * dy
 
         return 0 < dot_product < length_squared
 

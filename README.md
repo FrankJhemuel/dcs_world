@@ -16,12 +16,13 @@ The system runs as several independent processes that communicate over a ZeroMQ 
 │  - robot registry    │        │  base.py           loads/deploys/stores │
 │  - mission planning  │        │                    the drones           │
 │  - POI registry      │        │  drone.py (x N)    runs each drone's    │
-└──────────┬───────────┘        │                    control loop         │
+│  - obstacle registry │        │                    control loop         │
+└──────────┬───────────┘        │                                         │
            │                    └────────────────────┬────────────────────┘
-           │        ┌──────────────────────┐         │
-           └────────┤    ZeroMQ broker     ├─────────┘
-                    │ :5555 (pub) :5556 (sub)
-                    └──────────────────────┘
+           │        ┌────────────────────────┐       │
+           └────────┤    ZeroMQ broker       ├───────┘
+                    │ :5555 (pub) :5556 (sub)│
+                    └────────────────────────┘
 ```
 
 - **`src/dcs_world`** contains the library: robot models, navigation, the world/map model, mission planning and the messaging layer. It has no dependency on CoppeliaSim and can be used on its own.
@@ -49,11 +50,11 @@ dcs_world/
     ├── config/                  YAML configuration loader
     ├── coppelia/                Helpers shared by the CoppeliaSim scripts
     ├── geometry/                Vector3, Position, Pose, Twist
-    ├── infrastructure/          Building (with POI status), RoadNetwork
+    ├── infrastructure/          Building (with POI status), Obstacle, RoadNetwork
     ├── robot/                   Robot, Drone, GroundRobot
     │   ├── navigation/          Proportional navigation controller with obstacle repulsion
     │   └── utils/               Status enums, A* path planner
-    ├── system/                  MissionControl class and the models it keeps of robots/POIs
+    ├── system/                  MissionControl class and the models it keeps of robots/POIs/obstacles
     ├── world/                   Procedural grid map generation
     └── mission_control.py       Mission Control application (entry point)
 ```
@@ -139,12 +140,13 @@ Stopping the simulation removes the generated map and the loaded drones, so the 
 | 5 | Plan an exploration mission over the whole map or a custom area |
 | 6 | List the points of interest (POIs) found so far |
 | 7 | Plan a monitoring mission over the whole map or a custom area |
+| 8 | List the ground obstacles detected so far |
 | 0 | Exit |
 
 For missions (options 5 and 7), Mission Control divides the area into one region per selected drone, then deploys the drones one at a time with a 5 s stagger and assigns each its task:
 
-- **Exploration:** the drone visits every road intersection in its region.
-- **Monitoring:** the drone flies to the intersection closest to its region's center.
+- **Exploration:** the drone visits every road intersection in its region, then flies back to its base and is stored.
+- **Monitoring:** the drone flies to the intersection closest to its region's center and stays there.
 
 Pressing Enter at the drone prompt selects all drones that are stored and idle.
 
@@ -164,7 +166,8 @@ Lifecycle:
 2. **Deployed:** the base moves the drone to its deployment point and activates it. That point becomes the drone's home position.
 3. **Executing a task:** the drone accepts a task only if it is deployed, not charging, returning or in error, and has enough battery to reach home. Otherwise it rejects the task with a reason.
 4. **Low battery:** while executing, the drone continuously compares its charge with the charge needed to fly home (distance × consumption × safety factor + reserve). When it falls below that, the drone reports the task as `FAILED` and flies home.
-5. **Returned:** the drone switches to `CHARGING` and notifies Mission Control, which requests that the base store it.
+5. **Exploration completed:** after its last waypoint the drone reports the task as `COMPLETED` and flies home. A monitoring drone stays at its point.
+6. **Returned:** the drone switches to `CHARGING` and notifies Mission Control, which requests that the base store it.
 
 Storing a drone in the middle of a task aborts the task and reports it as `FAILED`.
 
@@ -177,7 +180,7 @@ Battery is consumed in proportion to the 3D distance flown.
   - Each hit is stored with the surface normal of what was hit.
   - Points are remembered for 0.5 s, so a sensor that flickers at the edge of its range doesn't make the avoidance jitter. A new hit replaces any remembered point within 0.1 m of it, so a wall seen repeatedly isn't counted several times.
   - Buildings within `DETECTION_RANGE` are reported as possible POIs.
-  - The downward sensor is used only when descending after a hop (see below), to avoid landing on something.
+  - The downward sensor is not used for avoidance. It reports ground obstacles the drone flies over as obstacle detections, and roofs below (during a hop) as possible POIs. When descending after a hop (see below), it keeps the drone from landing on something.
 - **Potential field.**
   - The drone is pulled toward its target and pushed away from obstacles within `influence_distance`. Both the pull and the push are capped at the drone's maximum speed, so neither can drown out the other. This matters in the 1 m streets between buildings, where both walls are always in range.
   - The push follows the surface normal, i.e. directly off the wall. This keeps a wall seen at a shallow angle from pushing the drone backwards.
@@ -214,9 +217,12 @@ Messages are Python dataclasses serialized as JSON and exchanged through the bro
 | `<drone>.explore.request` / `.response` | Mission Control ↔ drone | `ExplorationTaskMessage` / `ExplorationResponseMessage` |
 | `<drone>.monitor.request` / `.response` | Mission Control ↔ drone | `MonitoringTaskMessage` / `MonitoringResponseMessage` |
 | `<drone>.poi` | drone → Mission Control | `POIMessage` |
+| `<drone>.obstacle` | drone → Mission Control | `ObstacleMessage` |
 | `<drone>.return.completed` | drone → Mission Control | `RobotReturnCompletedMessage` |
 
-Drones send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI.
+Drones send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Each detected ground obstacle is also reported once per drone.
+
+Buildings and ground obstacles are identified by their map IDs (`building_<n>`, `obstacle_<n>`), which are also their object names in the scene. Mission Control generates the same map from the same configuration and looks the IDs up there. It keeps the detected obstacles for planning ground robot routes with the A* `PathPlanner`, which treats an obstacle within 0.3 m of a road segment as blocking it.
 
 Drone publishers never use the blocking subscription handshake, so a missing subscriber cannot stall the simulation.
 

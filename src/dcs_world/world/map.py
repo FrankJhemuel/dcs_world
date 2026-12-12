@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 import random
 
-from dcs_world.infrastructure import Building, RoadNetwork
+from dcs_world.infrastructure import Building, Obstacle, RoadNetwork
 from dcs_world.geometry.position import Position
 from dcs_world.config.config_loader import ConfigLoader
 
@@ -46,7 +46,7 @@ class Map:
 
         self.buildings: list[Building] = []
         self.road_network: RoadNetwork = RoadNetwork()
-        self.obstacles: list[Position] = []
+        self.obstacles: list[Obstacle] = []
 
     def generate_map(
         self,
@@ -166,6 +166,10 @@ class Map:
 
                 self.add_building(building)
 
+        # Obstacle IDs are also their aliases in the CoppeliaSim scene, like
+        # building IDs, so detections can be matched to the map.
+        obstacle_index = 1
+
         # Generate obstacles on horizontal road segments.
         for row in range(rows + 1):
             for col in range(cols):
@@ -183,7 +187,10 @@ class Map:
                     start.y + t * (end.y - start.y),
                 )
 
-                self.add_obstacle(position)
+                self.add_obstacle(
+                    Obstacle(position=position, id=f"obstacle_{obstacle_index}")
+                )
+                obstacle_index += 1
 
         # Generate obstacles on vertical road segments.
         for row in range(rows):
@@ -202,18 +209,35 @@ class Map:
                     start.y + t * (end.y - start.y),
                 )
 
-                self.add_obstacle(position)
+                self.add_obstacle(
+                    Obstacle(position=position, id=f"obstacle_{obstacle_index}")
+                )
+                obstacle_index += 1
 
     # * === CRUD ===
 
     # === OBSTACLES ===
 
-    def add_obstacle(self, position: Position) -> None:
-        """Add an obstacle to the map."""
-        if not isinstance(position, Position):
-            raise TypeError("Expected a Position instance.")
-        if position not in self.obstacles:
-            self.obstacles.append(position)
+    def add_obstacle(self, obstacle: Obstacle) -> None:
+        """Add an obstacle to the map (ignored if one is already there)."""
+        if not isinstance(obstacle, Obstacle):
+            raise TypeError("Expected an Obstacle instance.")
+        if self.get_obstacle(obstacle.position) is None:
+            self.obstacles.append(obstacle)
+
+    def get_obstacle(self, position: Position) -> Obstacle | None:
+        """Retrieve the obstacle at a specific position, or None."""
+        for obstacle in self.obstacles:
+            if obstacle.position == position:
+                return obstacle
+        return None
+
+    def get_obstacle_by_id(self, obstacle_id: str) -> Obstacle | None:
+        """Retrieve an obstacle by its unique identifier, or None."""
+        for obstacle in self.obstacles:
+            if obstacle.id == obstacle_id:
+                return obstacle
+        return None
 
     # === BUILDINGS ===
 

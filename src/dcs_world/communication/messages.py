@@ -159,7 +159,7 @@ class ObstacleMessage:
 
     timestamp: float
     id: str
-    position: Position
+    obstacle_id: str
 
 
 @dataclass

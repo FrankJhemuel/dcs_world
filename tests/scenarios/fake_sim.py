@@ -9,7 +9,8 @@ Scene layout used by the fake:
   11-14: proximity sensors front/back/left/right (14 is explicitly handled);
   15: downward proximity sensor (prox_below);
 - handle 5: a shape of the drone's own body;
-- handles 20-24: scene objects (ground, road, buildings, road obstacle).
+- handles 20-24: scene objects (ground, road, buildings, road obstacle
+  "obstacle_1", named like generate_map.py names it).
 - every sensor sits at world position (10, 20, 1) with identity rotation.
 """
 
@@ -28,7 +29,7 @@ ALIASES = {
     20: "GeneratedMap_Ground",
     21: "GeneratedMap_Road",
     22: "building_3",
-    23: "GeneratedMap_Obstacle_0",
+    23: "obstacle_1",
     24: "building_9",
 }
 NO_HIT = (0, 0.0, [0, 0, 0], -1, [0, 0, 1])

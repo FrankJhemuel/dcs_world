@@ -4,6 +4,7 @@ from dcs_world.geometry import Pose, Vector3
 from dcs_world.robot.navigation.navigation_controller import ObstaclePoint
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.communication.messages import (
+    ObstacleMessage,
     POIMessage,
     RobotReturnCompletedMessage,
     RobotStatusMessage,
@@ -32,6 +33,10 @@ OBSTACLE_MEMORY = 0.5    # seconds
 # Remembered points closer than this to a new detection are replaced by it.
 OBSTACLE_MERGE_DISTANCE = 0.1  # meters
 
+# Ground obstacles carry their map ID as alias (obstacle_<n>, see
+# coppelia/generate_map.py), like buildings (building_<n>).
+OBSTACLE_PREFIX = "obstacle_"
+
 # Scene objects that are never obstacles (flat surfaces below the drone).
 IGNORED_OBJECT_PREFIXES = (
     "GeneratedMap_Ground",
@@ -58,6 +63,7 @@ EXPLORATION_REQUEST_TOPIC_EXT = "explore.request"
 EXPLORATION_RESPONSE_TOPIC_EXT = "explore.response"
 STATUS_TOPIC_EXT = "status"
 POI_DETECTION_TOPIC_EXT = "poi"
+OBSTACLE_DETECTION_TOPIC_EXT = "obstacle"
 RETURN_COMPLETED_TOPIC_EXT = "return.completed"
 
 # Monitoring
@@ -240,6 +246,11 @@ def initialize_pubsub():
         topic=f"{self.drone.id}.{POI_DETECTION_TOPIC_EXT}"
     )
 
+    # Ground obstacle detections (seen with the downward sensor)
+    self.obstacle_detection_pub = Publisher(
+        topic=f"{self.drone.id}.{OBSTACLE_DETECTION_TOPIC_EXT}"
+    )
+
     self.return_pub = Publisher(
         topic=f"{self.drone.id}.{RETURN_COMPLETED_TOPIC_EXT}"
     )
@@ -265,6 +276,7 @@ def initialize_pubsub():
         self.status_pub,
         self.exploration_response_pub,
         self.poi_detection_pub,
+        self.obstacle_detection_pub,
         self.return_pub,
         self.monitoring_response_pub,
     ]
@@ -345,6 +357,28 @@ def publish_poi_detection():
         #     f"[Drone] Detected POI: {building_id} at time {poi_message.timestamp}")
 
 
+def publish_obstacle_detection():
+    """Publish newly detected ground obstacles (once per obstacle)."""
+
+    new_obstacles = self.detected_obstacles - self.reported_obstacles
+
+    if not new_obstacles:
+        return
+
+    timestamp = sim.getSimulationTime()
+
+    for obstacle_id in new_obstacles:
+        self.obstacle_detection_pub.publish(
+            ObstacleMessage(
+                timestamp=timestamp,
+                id=self.drone.id,
+                obstacle_id=obstacle_id,
+            )
+        )
+
+    self.reported_obstacles |= new_obstacles
+
+
 def cleanup_pubsub():
     """Close all communication endpoints."""
 
@@ -382,11 +416,14 @@ def detect_objects():
     - Hits on the drone itself, the ground and roads are ignored.
     - Obstacle points are remembered for OBSTACLE_MEMORY seconds.
     - Buildings within DETECTION_RANGE are recorded as POI detections.
+    - The downward sensor records ground obstacles as obstacle detections
+      and buildings (roofs) as POI detections.
     """
 
     now = sim.getSimulationTime()
 
     self.detected_buildings = set()
+    self.detected_obstacles = set()
 
     # Forget obstacle points older than OBSTACLE_MEMORY.
     self.obstacle_memory = [
@@ -461,7 +498,10 @@ def read_below():
 
     Hits on the drone itself, the ground and roads are ignored, so a hit is
     a roof, a ground obstacle or another drone: something the drone must not
-    descend onto.
+    descend onto. Ground obstacles are also recorded in detected_obstacles,
+    and buildings in detected_buildings (POIs). A roof is only below the
+    drone during a hop, at least 0.6 m down, so DETECTION_RANGE is not
+    applied here: the sensor's own reach is the limit.
     """
 
     result, distance, _, object_handle, _ = read_sensor(self.prox_below)
@@ -469,8 +509,16 @@ def read_below():
     if result <= 0 or object_handle in self.own_handles:
         return None
 
-    if sim.getObjectAlias(object_handle).startswith(IGNORED_OBJECT_PREFIXES):
+    object_name = sim.getObjectAlias(object_handle)
+
+    if object_name.startswith(IGNORED_OBJECT_PREFIXES):
         return None
+
+    if object_name.startswith(OBSTACLE_PREFIX):
+        self.detected_obstacles.add(object_name)
+
+    elif object_name.startswith("building_"):
+        self.detected_buildings.add(object_name)
 
     return distance
             
@@ -491,6 +539,8 @@ def sysCall_init():
     self.obstacle_memory = []  # list of (sim time, ObstaclePoint)
     self.detected_buildings = set()
     self.reported_buildings = set()
+    self.detected_obstacles = set()
+    self.reported_obstacles = set()
 
     self.detection_timer = 0.0
     self.last_status_time = float("-inf")
@@ -661,8 +711,9 @@ def sysCall_actuation():
     # Publish robot telemetry (rate-limited)
     publish_status_throttled(STATUS_PERIOD_ACTIVE)
 
-    # Publish detected POIs
+    # Publish detected POIs and ground obstacles
     publish_poi_detection()
+    publish_obstacle_detection()
 
 # * ============================================================
 # * SENSING

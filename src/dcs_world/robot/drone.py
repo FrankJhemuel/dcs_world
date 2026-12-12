@@ -376,7 +376,12 @@ class Drone(Robot):
     # * ========================================================
 
     def _complete_exploration_task(self) -> None:
-        """Complete the current task and queue a completion response."""
+        """Complete the current task, queue a completion response and return.
+
+        The drone flies back to its base like after a low-battery return:
+        on arrival it starts CHARGING and sets return_completed, so mission
+        control stores it.
+        """
 
         self._queue_exploration_response(
             status=ExplorationResponseStatus.COMPLETED,
@@ -385,7 +390,9 @@ class Drone(Robot):
 
         self._current_task_id = None
         self.task_status = TaskStatus.COMPLETED
-        self.status = RobotStatus.IDLE
+        self.status = RobotStatus.RETURNING
+
+        print(f"[Drone] {self.id} exploration complete, returning to base.")
 
     def _fail_exploration_task(self, reason: str) -> None:
         """Mark the current task as failed and queue a response."""

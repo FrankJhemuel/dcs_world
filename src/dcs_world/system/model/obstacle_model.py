@@ -1,13 +1,12 @@
 from dataclasses import dataclass, fields
 
-from dcs_world.geometry.position import Position
-
 @dataclass
 class ObstacleModel:
     """Represent the observations collected by a robot regarding obstacles."""
 
     timestamp: float
-    position: Position
+    id: str
+    obstacle_id: str
     
     @classmethod
     def from_status_message(cls, message: 'ObstacleMessage') -> 'ObstacleModel': #type: ignore
