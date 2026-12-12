@@ -1,6 +1,7 @@
 from dcs_world.robot.drone import Drone
 from dcs_world.communication import Subscriber, Publisher
-from dcs_world.geometry import Pose
+from dcs_world.geometry import Pose, Vector3
+from dcs_world.robot.navigation.navigation_controller import ObstaclePoint
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.communication.messages import (
     POIMessage,
@@ -9,17 +10,40 @@ from dcs_world.communication.messages import (
     RobotActivationMessage,
     RobotDeactivationMessage,
     ExplorationTaskMessage,
+    MonitoringTaskMessage
 )
-from dcs_world.coppelia.utils import get_next_drone_id
-from dcs_world.system.model.poi_model import POIModel
+import re
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
+from dcs_world.coppelia.utils import get_next_drone_id
+
+# * ============================================================
+# * CONFIGURATION
+# * ============================================================
 
 # Proximity detection
 DETECTION_PERIOD = 0.1  # seconds (10 Hz)
-DETECTION_RANGE = 0.5    # meters
+DETECTION_RANGE = 0.5    # meters: max distance at which a building counts as a POI detection
+
+# How long a detected obstacle point is remembered. Sensor hits at the edge
+# of a cone flicker in and out; remembering points briefly keeps the
+# repulsive force from jittering.
+OBSTACLE_MEMORY = 0.5    # seconds
+
+# Remembered points closer than this to a new detection are replaced by it.
+OBSTACLE_MERGE_DISTANCE = 0.1  # meters
+
+# Scene objects that are never obstacles (flat surfaces below the drone).
+IGNORED_OBJECT_PREFIXES = (
+    "GeneratedMap_Ground",
+    "GeneratedMap_Road",
+)
+
+# Status publication rate.
+# Mission control only polls at 5 Hz, so publishing every simulation step
+# just floods the broker. Stored drones still publish slowly so that a
+# mission control started later can discover them (replaces the handshake).
+STATUS_PERIOD_ACTIVE = 0.2   # seconds (5 Hz)
+STATUS_PERIOD_STORED = 1.0   # seconds (1 Hz)
 
 # Topics
 
@@ -36,9 +60,13 @@ STATUS_TOPIC_EXT = "status"
 POI_DETECTION_TOPIC_EXT = "poi"
 RETURN_COMPLETED_TOPIC_EXT = "return.completed"
 
-# ============================================================
-# CALLBACKS
-# ============================================================
+# Monitoring
+MONITORING_REQUEST_TOPIC_EXT = "monitor.request"
+MONITORING_RESPONSE_TOPIC_EXT = "monitor.response"
+
+# * ============================================================
+# * CALLBACKS
+# * ============================================================
 
 
 def set_target_pose(pose, target_handle):
@@ -66,6 +94,10 @@ def on_reset_pose(msg: Pose):
 
     self.drone.reset_pose(msg)
 
+    # The base resets the pose to its deployment point when deploying, so
+    # that is where the drone must return to.
+    self.drone.base_location = msg.copy()
+
     set_target_pose(
         self.drone.pose,
         self.target_handle,
@@ -80,7 +112,7 @@ def on_activate(msg: RobotActivationMessage):
 
     print(f"[Drone] {self.drone.id} activated.")
 
-    # self.publish_status()
+    publish_status()
 
 
 def on_deactivate(msg: RobotDeactivationMessage):
@@ -89,9 +121,14 @@ def on_deactivate(msg: RobotDeactivationMessage):
     self.active = False
     self.drone.deployment_state = DeploymentState.STORED
 
+    # Abort any task in progress and report it to mission control.
+    self.drone.stop_for_storage()
+    publish_pending_exploration_response()
+    publish_pending_monitoring_response()
+
     print(f"[Drone] {self.drone.id} deactivated.")
 
-    # self.publish_status()
+    publish_status()
 
 # ------------------------------------------------------------
 # Exploration callbacks
@@ -110,10 +147,27 @@ def on_exploration_request(msg: ExplorationTaskMessage):
         f"{response.status.name}"
     )
 
+# ------------------------------------------------------------
+# Monitoring callbacks
+# ------------------------------------------------------------
 
-# ============================================================
-# COMMUNICATION
-# ============================================================
+
+def on_monitoring_request(msg: MonitoringTaskMessage):
+    """Process a monitoring task request."""
+
+    response = self.drone.assign_monitoring(msg)
+
+    self.monitoring_response_pub.publish(response)
+
+    print(
+        f"[Drone] Monitoring task {msg.task_id}: "
+        f"{response.status.name}"
+    )
+
+# * ============================================================
+# * COMMUNICATION
+# * ============================================================
+
 
 def initialize_handles():
     """Initialize communication endpoint collections."""
@@ -156,20 +210,29 @@ def initialize_pubsub():
         callback=on_exploration_request,
     )
 
+    # Monitoring task requests
+    self.monitoring_request_sub = Subscriber(
+        topic=f"{self.drone.id}.{MONITORING_REQUEST_TOPIC_EXT}",
+        message_type=MonitoringTaskMessage,
+        callback=on_monitoring_request,
+    )
+
     # --------------------------------------------------------
     # Publishers
     # --------------------------------------------------------
 
+    # NOTE: No handshake on drone publishers. A handshake blocks the
+    # simulation thread (up to 10 s per publisher) and raises if mission
+    # control is not running.
+
     # Robot status
     self.status_pub = Publisher(
         topic=f"{self.drone.id}.{STATUS_TOPIC_EXT}",
-        handshake=True,
     )
 
     # Exploration task responses
     self.exploration_response_pub = Publisher(
         topic=f"{self.drone.id}.{EXPLORATION_RESPONSE_TOPIC_EXT}",
-        handshake=True,
     )
 
     # Point of interest detections
@@ -181,6 +244,11 @@ def initialize_pubsub():
         topic=f"{self.drone.id}.{RETURN_COMPLETED_TOPIC_EXT}"
     )
 
+    # Monitoring task responses
+    self.monitoring_response_pub = Publisher(
+        topic=f"{self.drone.id}.{MONITORING_RESPONSE_TOPIC_EXT}",
+    )
+
     # --------------------------------------------------------
     # Register endpoints
     # --------------------------------------------------------
@@ -190,6 +258,7 @@ def initialize_pubsub():
         self.activate_sub,
         self.deactivate_sub,
         self.exploration_request_sub,
+        self.monitoring_request_sub,
     ]
 
     self.publishers = [
@@ -197,6 +266,7 @@ def initialize_pubsub():
         self.exploration_response_pub,
         self.poi_detection_pub,
         self.return_pub,
+        self.monitoring_response_pub,
     ]
 
 
@@ -207,16 +277,30 @@ def receive_messages():
         subscriber.receive()
 
 
-def publish_pending_task_response():
+def publish_pending_exploration_response():
     """Publish a pending exploration lifecycle response."""
 
-    response = self.drone.consume_task_response()
+    response = self.drone.consume_exploration_response()
 
     if response is not None:
         self.exploration_response_pub.publish(response)
 
         print(
             f"[Drone] Exploration task {response.task_id}: "
+            f"{response.status.name}"
+        )
+
+
+def publish_pending_monitoring_response():
+    """Publish a pending monitoring lifecycle response."""
+
+    response = self.drone.consume_monitoring_response()
+
+    if response is not None:
+        self.monitoring_response_pub.publish(response)
+
+        print(
+            f"[Drone] Monitoring task {response.task_id}: "
             f"{response.status.name}"
         )
 
@@ -228,17 +312,35 @@ def publish_status():
         RobotStatusMessage.from_robot(self.drone)
     )
 
+    self.last_status_time = sim.getSimulationTime()
+
+
+def publish_status_throttled(period: float):
+    """Publish the robot status at most once per period."""
+
+    if sim.getSimulationTime() - self.last_status_time >= period:
+        publish_status()
+
 
 def publish_poi_detection():
-    """Publish a detected point of interest."""
+    """Publish newly detected points of interest (once per building)."""
 
-    for building_id in self.detected_buildings:
+    new_buildings = self.detected_buildings - self.reported_buildings
+
+    if not new_buildings:
+        return
+
+    timestamp = sim.getSimulationTime()
+
+    for building_id in new_buildings:
         poi_message = POIMessage(
-            timestamp=sim.getSimulationTime(),
+            timestamp=timestamp,
             id=self.drone.id,
             building_id=building_id,
         )
         self.poi_detection_pub.publish(poi_message)
+
+    self.reported_buildings |= new_buildings
         # print(
         #     f"[Drone] Detected POI: {building_id} at time {poi_message.timestamp}")
 
@@ -247,61 +349,134 @@ def cleanup_pubsub():
     """Close all communication endpoints."""
 
     for endpoint in self.subscribers + self.publishers:
-        endpoint.close()
+        try:
+            endpoint.close()
+        except Exception as error:
+            print(f"[Drone] Failed to close endpoint: {error}")
 
     self.subscribers.clear()
     self.publishers.clear()
 
-# ============================================================
-# SENSOR
-# ============================================================
+# * ============================================================
+# * SENSOR
+# * ============================================================
+
+
+def read_sensor(sensor_handle):
+    """Read a proximity sensor without computing it twice.
+
+    Sensors handled automatically by CoppeliaSim are already computed in the
+    sensing phase, so their last result is just read. Only sensors flagged
+    for explicit handling are computed here.
+    """
+
+    if sensor_handle in self.explicit_sensors:
+        return sim.handleProximitySensor(sensor_handle)
+
+    return sim.readProximitySensor(sensor_handle)
 
 
 def detect_objects():
-    """Detect the closest object from each directional proximity sensor."""
+    """Detect obstacles and buildings with the directional proximity sensors.
 
-    self.obstacles = []
+    - Hits on the drone itself, the ground and roads are ignored.
+    - Obstacle points are remembered for OBSTACLE_MEMORY seconds.
+    - Buildings within DETECTION_RANGE are recorded as POI detections.
+    """
+
+    now = sim.getSimulationTime()
+
     self.detected_buildings = set()
+
+    # Forget obstacle points older than OBSTACLE_MEMORY.
+    self.obstacle_memory = [
+        (timestamp, pose)
+        for timestamp, pose in self.obstacle_memory
+        if now - timestamp <= OBSTACLE_MEMORY
+    ]
 
     for direction, sensor_handle in self.proximity_sensors.items():
 
-        result, distance, point, object_handle, normal = (
-            sim.handleProximitySensor(sensor_handle)
+        result, distance, point, object_handle, normal = read_sensor(
+            sensor_handle
         )
 
         if result <= 0:
             continue
 
+        # Never treat the drone's own body as an obstacle.
+        if object_handle in self.own_handles:
+            continue
+
         object_name = sim.getObjectAlias(object_handle)
 
-        # Detection point is expressed in the sensor's reference frame.
-        # Transform it into the drone's reference frame.
+        if object_name.startswith(IGNORED_OBJECT_PREFIXES):
+            continue
+
+        # Transform detection point directly into world coordinates.
         sensor_matrix = sim.getObjectMatrix(sensor_handle, -1)
-        world_point = sim.multiplyVector(sensor_matrix, point)
 
-        drone_matrix = sim.getObjectMatrix(self.drone_handle, -1)
-        inverse_drone_matrix = sim.getMatrixInverse(drone_matrix)
-
-        relative_point = sim.multiplyVector(
-            inverse_drone_matrix,
-            world_point
+        world_point = sim.multiplyVector(
+            sensor_matrix,
+            point
         )
 
-        obstacle_pose = Pose.from_coordinates(
-            x=relative_point[0],
-            y=relative_point[1],
-            z=relative_point[2],
-            yaw=0.0  # Orientation is not relevant for obstacles
+        # The surface normal is a direction: rotate it only (no translation).
+        rotation = list(sensor_matrix)
+        rotation[3] = rotation[7] = rotation[11] = 0.0
+
+        world_normal = sim.multiplyVector(rotation, normal)
+
+        obstacle = ObstaclePoint(
+            position=Vector3(*world_point[:3]),
+            normal=Vector3(*world_normal[:3]),
         )
 
-        self.obstacles.append(obstacle_pose)
+        # Replace remembered points at (nearly) the same spot, so a wall seen
+        # repeatedly is not counted several times (which would multiply its
+        # repulsive force).
+        self.obstacle_memory = [
+            (timestamp, remembered)
+            for timestamp, remembered in self.obstacle_memory
+            if (remembered.position - obstacle.position).magnitude
+            > OBSTACLE_MERGE_DISTANCE
+        ]
 
-        if object_name.startswith("building_"):
+        self.obstacle_memory.append((now, obstacle))
+
+        if (
+            object_name.startswith("building_")
+            and distance <= DETECTION_RANGE
+        ):
             self.detected_buildings.add(object_name)
 
-# ============================================================
-# INITIALIZATION
-# ============================================================
+    self.obstacles = [pose for _, pose in self.obstacle_memory]
+
+    # Whatever is directly below (used when descending after a hop).
+    self.drone.below_distance = read_below()
+
+
+def read_below():
+    """Distance to whatever is directly below the drone, or None.
+
+    Hits on the drone itself, the ground and roads are ignored, so a hit is
+    a roof, a ground obstacle or another drone: something the drone must not
+    descend onto.
+    """
+
+    result, distance, _, object_handle, _ = read_sensor(self.prox_below)
+
+    if result <= 0 or object_handle in self.own_handles:
+        return None
+
+    if sim.getObjectAlias(object_handle).startswith(IGNORED_OBJECT_PREFIXES):
+        return None
+
+    return distance
+            
+# * ============================================================
+# * INITIALIZATION
+# * ============================================================
 
 
 def sysCall_init():
@@ -313,9 +488,12 @@ def sysCall_init():
     # Global Variables
     # --------------------------------------------------------
     self.obstacles = []
+    self.obstacle_memory = []  # list of (sim time, ObstaclePoint)
     self.detected_buildings = set()
+    self.reported_buildings = set()
 
     self.detection_timer = 0.0
+    self.last_status_time = float("-inf")
 
     # --------------------------------------------------------
     # Initialize handles
@@ -334,12 +512,28 @@ def sysCall_init():
     self.prox_back = sim.getObject("../prox_back")
     self.prox_left = sim.getObject("../prox_left")
     self.prox_right = sim.getObject("../prox_right")
+    self.prox_below = sim.getObject("../prox_below")
 
     self.proximity_sensors = {
         "front": self.prox_front,
         "back": self.prox_back,
         "left": self.prox_left,
         "right": self.prox_right,
+    }
+
+    # Objects belonging to this drone, which its own sensors must ignore.
+    # Collected before the target is detached below.
+    self.own_handles = set(
+        sim.getObjectsInTree(self.drone_handle, sim.handle_all, 0)
+    )
+    self.own_handles.add(self.target_handle)
+
+    # Sensors flagged for explicit handling must be computed by this script;
+    # all others are computed automatically and only need to be read.
+    self.explicit_sensors = {
+        handle
+        for handle in (*self.proximity_sensors.values(), self.prox_below)
+        if sim.getExplicitHandling(handle) & 1
     }
 
     # Detach target while preserving world pose
@@ -353,9 +547,17 @@ def sysCall_init():
     # Robot identification
     # --------------------------------------------------------
 
-    robot_id = get_next_drone_id(sim)
+    # Use the alias assigned by the base (e.g. "drone_3") so the drone's
+    # topics always match the names the base uses. Fall back to the shared
+    # counter only if the alias has not been set.
+    alias = sim.getObjectAlias(self.drone_handle)
 
-    print(f"[Drone ID] Generated: {robot_id}")
+    if re.fullmatch(r"drone_\d+", alias):
+        robot_id = alias
+    else:
+        robot_id = get_next_drone_id(sim)
+
+    print(f"[Drone ID] {robot_id}")
 
     # --------------------------------------------------------
     # Initial pose
@@ -382,10 +584,12 @@ def sysCall_init():
     # Drone initialization
     # --------------------------------------------------------
 
+    # The drone starts at the base's deployment point, so that is its base.
     self.drone = Drone(
         id=str(robot_id),
         init_pose=init_pose,
         init_soc=100.0,
+        base_location=init_pose,
     )
 
     self.dt = sim.getSimulationTimeStep()
@@ -408,22 +612,32 @@ def sysCall_init():
     )
 
 
-# ============================================================
-# ACTUATION
-# ============================================================
+# * ============================================================
+# * ACTUATION
+# * ============================================================
 
 def sysCall_actuation():
 
     # Receive pending messages
     receive_messages()
 
-    # Do not update drone while stored
+    # While stored the drone does not fly, but it charges and keeps
+    # announcing its status slowly.
     if not self.active:
+        self.drone.run_stored(self.dt)
+        publish_status_throttled(STATUS_PERIOD_STORED)
         return
 
     # Execute autonomous behavior
     self.drone.run(self.dt,
                    obstacle_poses=self.obstacles)
+
+    # if self.drone.id == "drone_2":
+    #     print(
+    #         f"[{self.drone.id}] "
+    #         f"Position: {self.drone.pose} | "
+    #         f"Target: {self.drone._monitoring_target}"
+    #     )
 
     if self.drone.return_completed:
         self.return_pub.publish(
@@ -432,7 +646,8 @@ def sysCall_actuation():
         self.drone.return_completed = False
 
     # Publish task lifecycle events
-    publish_pending_task_response()
+    publish_pending_exploration_response()
+    publish_pending_monitoring_response()
 
     # --------------------------------------------------------
     # Update target visualization
@@ -443,15 +658,15 @@ def sysCall_actuation():
         self.target_handle,
     )
 
-    # Publish robot telemetry
-    publish_status()
+    # Publish robot telemetry (rate-limited)
+    publish_status_throttled(STATUS_PERIOD_ACTIVE)
 
     # Publish detected POIs
     publish_poi_detection()
 
-# ============================================================
-# SENSING
-# ============================================================
+# * ============================================================
+# * SENSING
+# * ============================================================
 
 
 def sysCall_sensing():
@@ -465,10 +680,36 @@ def sysCall_sensing():
         self.detection_timer = 0.0
         detect_objects()
 
+        # if self.drone.id == "drone_2":
+        #     print(
+        #         f"[{self.drone.id}] "
+        #         f"Obstacles: {len(self.obstacles)} | "
+        #         f"{self.obstacles}"
+        #     )
 
-# ============================================================
-# CLEANUP
-# ============================================================
+
+# * ============================================================
+# * CLEANUP
+# * ============================================================
 
 def sysCall_cleanup():
+
     cleanup_pubsub()
+
+    # The target was detached from the drone model in sysCall_init, so
+    # removing the drone model would not remove it (one orphaned target
+    # leaked per drone per run). Re-attach it to the drone so it is removed
+    # together with the model (and the hierarchy is restored when the drone
+    # is a static part of the scene). If the drone is already gone, remove
+    # the target directly.
+    try:
+        if not sim.isHandle(self.target_handle):
+            return
+
+        if sim.isHandle(self.drone_handle):
+            sim.setObjectParent(self.target_handle, self.drone_handle, True)
+        else:
+            sim.removeObject(self.target_handle)
+
+    except Exception as error:
+        print(f"[Drone] Failed to clean up target: {error}")

@@ -149,7 +149,31 @@ def sysCall_cleanup():
     for publisher in self.deactivation_publishers.values():
         publisher.close()
 
+    # --------------------------------------------------------
+    # REMOVE LOADED DRONE MODELS
+    # --------------------------------------------------------
+    # Models loaded with sim.loadModel during simulation are NOT removed
+    # automatically when the simulation stops. Without this, every
+    # start/stop cycle adds NUM_DRONES more drones (each with its own
+    # Python script process), which eventually exhausts memory.
+
+    remove_drone_models()
+
     print("[Base] Stopped.")
+
+
+def remove_drone_models():
+    """Remove all drone models loaded by this script."""
+
+    for id, drone_handle in self.drones.items():
+        try:
+            if sim.isHandle(drone_handle):
+                sim.removeModel(drone_handle)
+        except Exception as error:
+            print(f"[Base] Failed to remove {id}: {error}")
+
+    self.drones.clear()
+    self.model_properties.clear()
 
 
 # ============================================================
@@ -280,6 +304,10 @@ def initialize_drone_inventory():
         )
 
         print(f"[Base] Loaded {id}.")
+
+    # Reserve the IDs used above so any other ID allocation
+    # (see dcs_world.coppelia.utils) does not collide with them.
+    sim.setInt32Signal(DRONE_ID_SIGNAL, counter + NUM_DRONES)
 
     print(
         f"[Base] Successfully loaded {NUM_DRONES} drones."

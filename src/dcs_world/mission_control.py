@@ -12,6 +12,7 @@ from dcs_world.system.model.robot_model import DeploymentState
 from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
+    MonitoringResponseMessage,
     POIMessage,
     RobotManagementStatus,
     RobotStatusMessage,
@@ -21,6 +22,7 @@ from dcs_world.communication.messages import (
     ExplorationTaskMessage,
     ExplorationResponseMessage,
     RobotReturnCompletedMessage,
+    MonitoringTaskMessage
 )
 
 from dcs_world.geometry import Pose
@@ -44,10 +46,9 @@ RETURN_COMPLETED_TOPIC = "drone_*.return.completed"
 
 ROBOT_STATUS_TOPIC = "*.status"
 EXPLORATION_RESPONSE_TOPIC = "drone_*.explore.response"
+MONITORING_RESPONSE_TOPIC = "drone_*.monitor.response"
 
 POI_DETECTION_TOPIC = "drone_*.poi"
-
-SEED = 42
 
 # * ============================================================
 # * GLOBAL VARIABLES
@@ -59,6 +60,7 @@ subscribers = []
 publishers = []
 
 exploration_publishers = {}
+monitoring_publishers = {}
 
 command_queue = queue.Queue()
 
@@ -93,6 +95,7 @@ def on_robot_status(msg: RobotStatusMessage):
 
 # Deployment callbacks
 
+
 def on_deployment_response(msg: RobotManagementResponseMessage):
     """Process deployment responses received from the base."""
 
@@ -107,6 +110,7 @@ def on_deployment_response(msg: RobotManagementResponseMessage):
 
 # Storage callbacks
 
+
 def on_storage_response(msg: RobotManagementResponseMessage):
     """Process storage responses received from the base."""
 
@@ -118,20 +122,22 @@ def on_storage_response(msg: RobotManagementResponseMessage):
 
     if msg.reason:
         print(f"[MissionControl] Reason: {msg.reason}")
-        
+
     if msg.status == RobotManagementStatus.SUCCEEDED:
 
         drone = mission_control.get_drone(msg.id)
 
+        # Only the deployment state is updated locally. The operational
+        # status (e.g. CHARGING) is reported by the drone itself.
         if drone is not None:
             drone.deployment_state = DeploymentState.STORED
-            drone.status = RobotStatus.IDLE
 
         print(
             f"[MissionControl] {msg.id} is now marked as stored."
         )
 
 # Exploration callbacks
+
 
 def on_exploration_response(msg: ExplorationResponseMessage):
     """Process exploration task responses received from a drone."""
@@ -146,7 +152,24 @@ def on_exploration_response(msg: ExplorationResponseMessage):
     if msg.reason:
         print(f"[MissionControl] Reason: {msg.reason}")
 
+# Monitoring callbacks
+
+
+def on_monitoring_response(msg: MonitoringResponseMessage):
+    """Process monitoring task responses received from a drone."""
+
+    print(
+        f"\n[MissionControl] Monitoring response | "
+        f"Task: {msg.task_id} | "
+        f"Drone: {msg.id} | "
+        f"Status: {msg.status.name}"
+    )
+
+    if msg.reason:
+        print(f"[MissionControl] Reason: {msg.reason}")
+
 # POI callbacks
+
 
 def on_poi_message(msg: 'POIMessage'):
     """Process incoming POI messages from drones."""
@@ -159,6 +182,7 @@ def on_poi_message(msg: 'POIMessage'):
 
 # Return completed callbacks
 
+
 def on_return_completed(msg: RobotReturnCompletedMessage):
     """Process a drone return-completed event."""
 
@@ -167,7 +191,7 @@ def on_return_completed(msg: RobotReturnCompletedMessage):
     )
 
     request_storage(msg.id)
-    
+
 # * ============================================================
 # * COMMUNICATION
 # * ============================================================
@@ -184,6 +208,7 @@ def initialize_handles():
     publishers = []
 
     exploration_publishers.clear()
+    monitoring_publishers.clear()
 
 # Publisher and subscriber initialization
 
@@ -223,11 +248,17 @@ def initialize_pubsub():
         message_type=POIMessage,
         callback=on_poi_message,
     )
-    
+
     return_completed_sub = Subscriber(
         topic=RETURN_COMPLETED_TOPIC,
         message_type=RobotReturnCompletedMessage,
         callback=on_return_completed,
+    )
+
+    monitoring_response_sub = Subscriber(
+        topic=MONITORING_RESPONSE_TOPIC,
+        message_type=MonitoringResponseMessage,
+        callback=on_monitoring_response,
     )
 
     # --------------------------------------------------------
@@ -253,6 +284,7 @@ def initialize_pubsub():
         exploration_response_sub,
         poi_sub,
         return_completed_sub,
+        monitoring_response_sub,
     ])
 
     publishers.extend([
@@ -275,6 +307,21 @@ def get_exploration_publisher(robot_id: str) -> Publisher:
 
     return exploration_publishers[robot_id]
 
+# Monitoring publisher management
+
+
+def get_monitoring_publisher(robot_id: str) -> Publisher:
+    """Get or create a monitoring publisher for a drone."""
+
+    if robot_id not in monitoring_publishers:
+
+        monitoring_publishers[robot_id] = Publisher(
+            topic=f"{robot_id}.monitor.request",
+            handshake=True,
+        )
+
+    return monitoring_publishers[robot_id]
+
 # Message reception
 
 
@@ -296,9 +343,13 @@ def cleanup_pubsub():
     for publisher in exploration_publishers.values():
         publisher.close()
 
+    for publisher in monitoring_publishers.values():
+        publisher.close()
+
     subscribers.clear()
     publishers.clear()
     exploration_publishers.clear()
+    monitoring_publishers.clear()
 
 # * ============================================================
 # * ROBOT MANAGEMENT
@@ -317,6 +368,18 @@ def request_deployment(robot_id: str):
     print(
         f"[MissionControl] Deployment requested: {robot_id}"
     )
+
+# Waiting
+
+
+def wait_processing_messages(duration: float):
+    """Wait for a duration while still processing incoming messages."""
+
+    start_time = time.perf_counter()
+
+    while time.perf_counter() - start_time < duration:
+        receive_messages()
+        time.sleep(0.1)
 
 # Deployment confirmation
 
@@ -414,14 +477,7 @@ def deploy_drones_sequentially(drone_ids: list[str]) -> bool:
                 f"before deploying the next drone..."
             )
 
-            delay_start = time.perf_counter()
-
-            while (
-                time.perf_counter() - delay_start
-                < DEPLOYMENT_STAGGER_DELAY
-            ):
-                receive_messages()
-                time.sleep(0.1)
+            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
 
     print(
         "\n[MissionControl] All selected drones are deployed."
@@ -551,9 +607,119 @@ def execute_exploration_mission(drone_ids, exploration_area):
                 f"{DEPLOYMENT_STAGGER_DELAY}s before next deployment..."
             )
 
-            time.sleep(DEPLOYMENT_STAGGER_DELAY)
+            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
 
     print("\n[MissionControl] Exploration mission dispatched.")
+
+# ============================================================
+# MONITORING MANAGEMENT
+# ============================================================
+
+# Monitoring task assignment
+
+
+def assign_monitoring_task(
+    robot_id: str,
+    target: Pose,
+):
+    """Assign a monitoring task to a drone."""
+
+    drone = mission_control.get_drone(robot_id)
+
+    if drone is None:
+        print(f"[MissionControl] Drone not found: {robot_id}")
+        return
+
+    task_id = uuid.uuid4().hex
+
+    message = MonitoringTaskMessage(
+        task_id=task_id,
+        target=target,
+    )
+
+    publisher = get_monitoring_publisher(robot_id)
+
+    publisher.publish(message)
+
+    print(
+        f"[MissionControl] Monitoring task assigned | "
+        f"Task: {task_id} | "
+        f"Drone: {robot_id}"
+    )
+
+# Monitoring mission execution
+
+
+def execute_monitoring_mission(drone_ids, monitoring_area):
+    """Stagger drone deployment and assign monitoring tasks individually."""
+
+    try:
+        assignments = mission_control.plan_monitoring_mission(
+            drone_ids=drone_ids,
+            area_of_interest=monitoring_area,
+        )
+
+    except (ValueError, KeyError) as error:
+        print(f"[MissionControl] Planning failed: {error}")
+        return
+
+    for index, robot_id in enumerate(drone_ids):
+
+        drone = mission_control.get_drone(robot_id)
+
+        if drone is None:
+            print(f"[MissionControl] Unknown drone: {robot_id}")
+            continue
+
+        # CHECK MONITORING TARGET
+        target = assignments.get(robot_id)
+
+        if target is None:
+            print(
+                f"[MissionControl] Skipping {robot_id}: "
+                "no monitoring waypoint."
+            )
+            continue
+
+        # DEPLOYMENT
+        if drone.deployment_state != DeploymentState.DEPLOYED:
+
+            print(
+                f"\n[MissionControl] Deploying "
+                f"{robot_id} ({index + 1}/{len(drone_ids)})..."
+            )
+
+            request_deployment(robot_id)
+
+            if not wait_for_deployment(robot_id):
+                print(
+                    f"[MissionControl] Skipping {robot_id}: "
+                    "deployment unsuccessful."
+                )
+                continue
+
+        # MONITORING TASK ASSIGNMENT
+        print(
+            f"[MissionControl] Assigning monitoring task "
+            f"to {robot_id}..."
+        )
+
+        assign_monitoring_task(
+            robot_id=robot_id,
+            target=target,
+        )
+
+        # STAGGERED DEPLOYMENT DELAY
+        if index < len(drone_ids) - 1:
+
+            print(
+                f"[MissionControl] Waiting "
+                f"{DEPLOYMENT_STAGGER_DELAY}s before next deployment..."
+            )
+
+            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
+
+    print("\n[MissionControl] Monitoring mission dispatched.")
 
 # * ============================================================
 # * MENU INTERFACE
@@ -753,6 +919,105 @@ def menu_plan_exploration():
         (drone_ids, exploration_area),
     ))
 
+# Monitoring planning menu
+
+
+def menu_plan_monitoring():
+    """Collect drone selection and monitoring area."""
+
+    print("\n========== PLAN MONITORING ==========")
+
+    drone_ids_input = input(
+        "Select drones (e.g. 1,2,3,4,5) [Enter = all available]: "
+    ).strip()
+
+    if drone_ids_input:
+
+        try:
+            drone_ids = [
+                f"drone_{int(drone_id.strip())}"
+                for drone_id in drone_ids_input.split(",")
+                if drone_id.strip()
+            ]
+
+            if len(drone_ids) != len(set(drone_ids)):
+                print("[MissionControl] Duplicate drone IDs.")
+                return
+
+        except ValueError:
+            print("[MissionControl] Invalid drone selection.")
+            return
+
+    else:
+
+        drone_ids = [
+            drone.id
+            for drone in mission_control.drones.values()
+            if (
+                drone.deployment_state == DeploymentState.STORED
+                and drone.status == RobotStatus.IDLE
+            )
+        ]
+
+        if not drone_ids:
+            print("[MissionControl] No available drones to deploy.")
+            return
+
+        print(
+            f"[MissionControl] Automatically selected "
+            f"{len(drone_ids)} available drones: {drone_ids}"
+        )
+
+    if not drone_ids:
+        print("[MissionControl] No drones selected.")
+        return
+
+    print("\nMonitoring area:")
+    print("1. Entire map")
+    print("2. Custom area")
+
+    try:
+        area_choice = input("Select area: ").strip()
+
+        if area_choice == "1":
+
+            monitoring_area = mission_control.get_exploration_bounds()
+
+        elif area_choice == "2":
+
+            x_min = float(input("Area X minimum: "))
+            x_max = float(input("Area X maximum: "))
+            y_min = float(input("Area Y minimum: "))
+            y_max = float(input("Area Y maximum: "))
+
+            monitoring_area = (
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            )
+
+        else:
+            print("[MissionControl] Invalid area selection.")
+            return
+
+        print(
+            f"\n[MissionControl] Selected drones: {drone_ids}"
+        )
+        print(
+            f"[MissionControl] Monitoring area: {monitoring_area}"
+        )
+
+    except ValueError:
+        print("[MissionControl] Invalid input.")
+        return
+
+    command_queue.put((
+        "plan_monitoring",
+        (drone_ids, monitoring_area),
+    ))
+
+
 # Main menu
 
 
@@ -769,6 +1034,7 @@ def display_menu():
     print("4. Request drone storage")
     print("5. Plan and assign exploration mission")
     print("6. List registered points of interest (POIs)")
+    print("7. Plan and assign monitoring mission")
     print("0. Exit")
     print("========================================")
 
@@ -837,6 +1103,10 @@ def menu_input_loop():
 
             display_pois()
 
+        elif choice == "7":
+
+            menu_plan_monitoring()
+
         else:
             print("[MissionControl] Invalid option.")
 
@@ -891,6 +1161,15 @@ def process_commands():
                 exploration_area=exploration_area,
             )
 
+        elif command == "plan_monitoring":
+
+            drone_ids, monitoring_area = args
+
+            execute_monitoring_mission(
+                drone_ids=drone_ids,
+                monitoring_area=monitoring_area,
+            )
+
     return True
 
 
@@ -907,11 +1186,10 @@ def initialization():
     # Mission Control initialization
     # --------------------------------------------------------
 
+    # MissionControl generates its map from config/map_config.yaml, the same
+    # file the CoppeliaSim map script uses, so building IDs match on both
+    # sides. Do not override the seed here.
     mission_control = MissionControl()
-
-    mission_control.generate_map(
-        seed=SEED
-    )
 
     # --------------------------------------------------------
     # Communication initialization
@@ -924,10 +1202,10 @@ def initialization():
         "[MissionControl] Communication initialized."
     )
 
-
 # * ============================================================
 # * EXECUTION
 # * ============================================================
+
 
 def main():
 
@@ -1004,10 +1282,10 @@ def main():
             "[MissionControl] Shutdown complete."
         )
 
-
 # * ============================================================
 # * ENTRY POINT
 # * ============================================================
+
 
 if __name__ == "__main__":
     main()

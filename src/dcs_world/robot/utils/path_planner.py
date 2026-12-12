@@ -16,7 +16,7 @@ class PathPlanner:
     @staticmethod
     def distance(a: Position, b: Position) -> float:
         """Calculate horizontal Euclidean distance between two positions."""
-        return math.hypot(a.x - b.x, a.z - b.z)
+        return math.hypot(a.x - b.x, a.y - b.y)
 
     def add_obstacle(self, obstacle: Position):
         """Add an obstacle to the environment."""
@@ -41,20 +41,20 @@ class PathPlanner:
     ) -> bool:
         """Check whether an obstacle lies on the segment between two positions."""
         dx = end.x - start.x
-        dz = end.z - start.z
+        dy = end.y - start.y
 
         ox = obstacle.x - start.x
-        oz = obstacle.z - start.z
+        oy = obstacle.y - start.y
 
         # Check whether the obstacle lies on the same line as the road.
-        cross_product = dx * oz - dz * ox
+        cross_product = dx * oy - dy * ox
 
         if not math.isclose(cross_product, 0.0, abs_tol=1e-6):
             return False
 
         # Check whether the obstacle lies strictly between the endpoints.
-        dot_product = ox * dx + oz * dz
-        length_squared = dx * dx + dz * dz
+        dot_product = ox * dx + oy * dy
+        length_squared = dx * dx + dy * dy
 
         return 0 < dot_product < length_squared
 

@@ -1,7 +1,6 @@
 from dcs_world.geometry.pose import Pose
 
-from .robot import Robot
-from .utils import RobotConfig
+from .robot import Robot, RobotConfig
 
 
 class GroundRobot(Robot):
@@ -14,7 +13,7 @@ class GroundRobot(Robot):
         id : str | None = None,
         init_pose: Pose | None = None,
         init_soc: float = 100.0,
-        config: RobotConfig = Robot.DEFAULT_CONFIG,
+        config: RobotConfig | None = None,
     ) -> None:
         """Initialize the ground robot with its initial state and configuration.
 
@@ -38,6 +37,6 @@ class GroundRobot(Robot):
             id=id,
             init_pose=init_pose,
             init_soc=init_soc,
-            config=config,
+            config=config if config is not None else RobotConfig(),
         )
         

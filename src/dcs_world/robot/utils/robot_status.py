@@ -8,7 +8,3 @@ class RobotStatus(Enum):
     EXECUTING = auto()
     RETURNING = auto()
     ERROR = auto()
-
-    # Drone-specific states
-    FLYING = auto()
-    LANDING = auto()

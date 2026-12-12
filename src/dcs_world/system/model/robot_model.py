@@ -1,7 +1,7 @@
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Literal
 
-from zmq import Enum
+from enum import Enum
 
 from dcs_world.geometry.pose import Pose
 from dcs_world.geometry.twist import Twist

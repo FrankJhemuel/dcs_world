@@ -107,6 +107,3 @@ class Publisher:
         if self.socket is not None:
             self.socket.close()
             self.socket = None
-
-    def __del__(self):
-        self.close()

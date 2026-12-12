@@ -22,6 +22,6 @@ class Twist:
         """Create a copy of the Twist instance."""
 
         return Twist(
-            linear=self.linear,
-            angular=self.angular
+            linear=self.linear.copy(),
+            angular=self.angular.copy()
         )

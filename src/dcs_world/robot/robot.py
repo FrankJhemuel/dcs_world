@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 import numpy as np
 import uuid
 
@@ -99,13 +100,14 @@ class Robot():
 
         # Initialize state
         if init_pose is None:
-            self._pose = Pose(
+            self._pose = Pose.from_coordinates(
                 x=0.0,
                 y=0.0,
+                z=0.0,
                 yaw=0.0,
             )
         else:
-            self._pose = init_pose
+            self._pose = init_pose.copy()
 
         self.soc = float(init_soc)
         
@@ -267,7 +269,7 @@ class Robot():
         if isinstance(dt, bool) or not isinstance(dt, (int, float)):
             raise TypeError("dt must be a numeric value.")
 
-        if not np.isfinite(dt) or dt <= 0:
+        if not math.isfinite(dt) or dt <= 0:
             raise ValueError("dt must be finite and positive.")
 
         # Current orientation (yaw)
@@ -280,31 +282,26 @@ class Robot():
 
         wz = cmd_vel.angular.z
 
-        # Transform body-frame linear velocity into world frame
-        rotation_matrix = np.array([
-            [np.cos(yaw), -np.sin(yaw)],
-            [np.sin(yaw),  np.cos(yaw)]
-        ])
+        # Transform body-frame linear velocity into world frame.
+        # Plain math is used instead of numpy: this runs every simulation
+        # step for every drone, and allocating numpy arrays each call is
+        # needless overhead.
+        cos_yaw = math.cos(yaw)
+        sin_yaw = math.sin(yaw)
 
-        velocity_body = np.array([
-            vx_body,
-            vy_body
-        ])
-
-        velocity_world = rotation_matrix @ velocity_body
+        vx_world = cos_yaw * vx_body - sin_yaw * vy_body
+        vy_world = sin_yaw * vx_body + cos_yaw * vy_body
 
         # Integrate position in world frame
-        self._pose.position.x += velocity_world[0] * dt
-        self._pose.position.y += velocity_world[1] * dt
+        self._pose.position.x += vx_world * dt
+        self._pose.position.y += vy_world * dt
         self._pose.position.z += vz_body * dt
 
-        # Integrate orientation
-        self._pose.orientation.z += wz * dt
-
-        # Keep yaw within [-pi, pi]
-        self._pose.orientation.z = np.arctan2(
-            np.sin(self._pose.orientation.z),
-            np.cos(self._pose.orientation.z)
+        # Integrate orientation and keep yaw within [-pi, pi]
+        new_yaw = self._pose.orientation.z + wz * dt
+        self._pose.orientation.z = math.atan2(
+            math.sin(new_yaw),
+            math.cos(new_yaw)
         )
 
         # Store commanded velocity

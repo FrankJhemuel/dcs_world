@@ -47,6 +47,25 @@ class ExplorationResponseMessage:
     status: ExplorationResponseStatus
     reason: str = ""
 
+
+@dataclass
+class MonitoringTaskMessage:
+    task_id: str
+    target: Pose
+
+class MonitoringResponseStatus(Enum):
+    ACCEPTED = auto()
+    REJECTED = auto()
+    COMPLETED = auto()
+    FAILED = auto()
+    
+@dataclass
+class MonitoringResponseMessage:
+    task_id: str
+    id: str
+    status: MonitoringResponseStatus
+    reason: str = ""
+
 # ============================================================
 # ROBOT MANAGEMENT MESSAGES
 # ============================================================
@@ -83,10 +102,12 @@ class RobotManagementResponseMessage:
     status: RobotManagementStatus
     reason: str = ""
 
+
 @dataclass
 class RobotReturnCompletedMessage:
     id: str
-    
+
+
 @dataclass
 class RobotStatusMessage:
     """Represent the status of a robot."""

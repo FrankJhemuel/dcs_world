@@ -1,10 +1,41 @@
-max_speed: 0.1
+max_speed: 0.2
 max_vertical_speed: 0.5
 max_yaw_rate: 1.0
-kp_position: 1.0
+kp_position: 2.0
 kp_yaw: 1.0
 position_tolerance: 0.1
 altitude_tolerance: 0.1
 yaw_tolerance: 0.1
 influence_distance: 1.0
-repulsion_gain: 0.2
+repulsion_gain: 0.5
+
+# Going around obstacles: sideways push along an obstacle's edge, as a
+# fraction of max_speed, applied while an obstacle blocks the way.
+tangential_gain: 1.0
+
+# Seconds the chosen side for going around is kept after losing contact with
+# the obstacle (bridges a sensor briefly losing it at a corner).
+side_hold_time: 1.0
+
+# Face the target while travelling so the front sensor looks along the path.
+# Within heading_align_distance of the target, the target's yaw is used.
+face_target_while_travelling: true
+heading_align_distance: 0.3
+
+# Local-minimum escape. Drones go around obstacles; they hop over vertically
+# (climb to escape_altitude above the buildings, fly to the next road
+# intersection on the way to the target, descend and carry on normally) only
+# when really stuck:
+#   - barely moving (< stuck_min_displacement m) for stuck_time s, or
+#   - going around for go_around_timeout s without getting
+#     stagnation_min_progress m closer to the target.
+escape_altitude: 2.6
+stuck_time: 5.0
+stuck_min_displacement: 0.2
+go_around_timeout: 40.0
+stagnation_min_progress: 0.05
+
+# Altitude of the exploration/monitoring waypoints planned by mission control.
+# Keep it below the building tops (~2.1 m) so the side proximity sensors see
+# buildings and register POIs.
+cruise_altitude: 1.0

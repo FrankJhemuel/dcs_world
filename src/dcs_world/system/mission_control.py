@@ -1,7 +1,12 @@
 import math
+import time
 
 from dcs_world.geometry import Position
 from dcs_world.geometry.pose import Pose
+from dcs_world.config.config_loader import ConfigLoader
+from dcs_world.robot.navigation.navigation_controller import (
+    NavigationControllerConfig,
+)
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.robot.utils.robot_status import RobotStatus
 from dcs_world.robot.utils.task_status import TaskStatus
@@ -32,6 +37,14 @@ class MissionControl:
         self.map = Map()
         self.map.generate_map()
 
+        # Altitude for planned waypoints. A fixed altitude, not the drone's
+        # current one: a drone still high after hopping over an obstacle
+        # would otherwise get every new waypoint at that height.
+        self.cruise_altitude: float = ConfigLoader.load(
+            "nav_controller_config.yaml",
+            NavigationControllerConfig,
+        ).cruise_altitude
+
         # ============================================================
         # ENVIRONMENTAL OBSERVATIONS
         # ============================================================
@@ -54,7 +67,7 @@ class MissionControl:
         }
 
     @property
-    def points_of_interest(self) -> list[POIModel]:
+    def points_of_interest(self) -> dict[str, POIModel]:
         """Return all registered points of interest."""
 
         return self.pois
@@ -83,6 +96,7 @@ class MissionControl:
             if robot.deployment_state == DeploymentState.DEPLOYED
             and robot.status not in (
                 RobotStatus.CHARGING,
+                RobotStatus.RETURNING,
                 RobotStatus.ERROR
             )
             and robot.task_status in available_task_states
@@ -117,7 +131,7 @@ class MissionControl:
         self.validate_exploration_area(exploration_area)
 
         # Divide the requested exploration area.
-        regions = self.divide_exploration_area(drone_ids, exploration_area)
+        regions = self.divide_area(drone_ids, exploration_area)
 
         # Assign road intersections to each region.
         assignments = self.assign_intersections_to_regions(regions)
@@ -155,16 +169,16 @@ class MissionControl:
 
         return x_min, x_max, y_min, y_max
 
-    def divide_exploration_area(
+    def divide_area(
         self,
         drone_ids: list[str],
-        exploration_area: tuple[float, float, float, float],
+        area_of_interest: tuple[float, float, float, float],
     ) -> dict[str, tuple[float, float, float, float]]:
 
         if not drone_ids:
             raise ValueError("At least one drone must be specified.")
 
-        x_min, x_max, y_min, y_max = exploration_area
+        x_min, x_max, y_min, y_max = area_of_interest
 
         n = len(drone_ids)
 
@@ -234,7 +248,7 @@ class MissionControl:
         for drone_id, intersections in assignments.items():
             drone = self.get_drone(drone_id)
 
-            altitude = drone.pose.z
+            altitude = self.cruise_altitude
             yaw = drone.pose.yaw
 
             waypoints[drone_id] = [
@@ -268,6 +282,88 @@ class MissionControl:
 
         self.pois[poi_model.building_id] = poi_model
 
+    # --------------------------------------------------------------
+    # MONITORING
+    # --------------------------------------------------------------
+
+    def plan_monitoring_mission(
+        self,
+        drone_ids: list[str],
+        area_of_interest: tuple[float, float, float, float]
+    ) -> dict[str, Pose]:
+
+        if not drone_ids:
+            raise ValueError("At least one drone must be specified.")
+
+        if len(drone_ids) != len(set(drone_ids)):
+            raise ValueError("Drone IDs must be unique.")
+
+        for drone_id in drone_ids:
+            if drone_id not in self.drones:
+                raise ValueError(f"Drone '{drone_id}' does not exist.")
+
+        self.validate_monitoring_area(area_of_interest)
+
+        regions = self.divide_area(drone_ids, area_of_interest)
+
+        return self.generate_monitoring_waypoints(regions)
+
+    def validate_monitoring_area(
+        self,
+        area_of_interest: tuple[float, float, float, float],
+    ) -> None:
+        """Validate the specified area of interest for monitoring."""
+
+        x_min, x_max, y_min, y_max = area_of_interest
+
+        map_x_min, map_x_max, map_y_min, map_y_max = self.get_exploration_bounds()
+
+        if x_min >= x_max or y_min >= y_max:
+            raise ValueError("Area of interest must have positive dimensions.")
+
+        if (
+            x_min < map_x_min
+            or x_max > map_x_max
+            or y_min < map_y_min
+            or y_max > map_y_max
+        ):
+            raise ValueError("Area of interest must be within map boundaries.")
+
+    def generate_monitoring_waypoints(
+        self,
+        regions: dict[str, tuple[float, float, float, float]]
+    ) -> dict[str, Pose]:
+        """Generate one monitoring waypoint per drone."""
+
+        assignments = self.assign_intersections_to_regions(regions)
+
+        waypoints = {}
+
+        for drone_id, intersections in assignments.items():
+
+            if not intersections:
+                continue
+
+            x_min, x_max, y_min, y_max = regions[drone_id]
+
+            center_x = (x_min + x_max) / 2
+            center_y = (y_min + y_max) / 2
+
+            selected = min(
+                intersections,
+                key=lambda p: (
+                    (p.x - center_x) ** 2 +
+                    (p.y - center_y) ** 2
+                )
+            )
+
+            waypoints[drone_id] = Pose(
+                position=(selected.x, selected.y, self.cruise_altitude),
+                orientation=(0.0, 0.0, 0.0)
+            )
+
+        return waypoints
+    
     # ================================================================
     # ROBOT MANAGEMENT - DEPLOYMENT
     # ================================================================
@@ -405,23 +501,12 @@ class MissionControl:
             seed=seed
         )
 
-    def get_exploration_bounds(self) -> tuple[float, float, float, float]:
-        config = self.map.config
-
-        x_min = 0.0
-        x_max = config.cols * config.spacing
-
-        y_min = 0.0
-        y_max = config.rows * config.spacing
-
-        return x_min, x_max, y_min, y_max
-
     # ================================================================
     # ENVIRONMENT MODEL - POINTS OF INTEREST
     # ================================================================
 
-    def add_poi(self, position: Position) -> None:
-        """Register a building as a point of interest at the given position."""
+    def add_poi(self, position: Position, robot_id: str = "") -> None:
+        """Register the building at the given position as a point of interest."""
 
         if not isinstance(position, Position):
             raise TypeError("Expected a Position instance.")
@@ -431,8 +516,12 @@ class MissionControl:
         if building is None:
             raise ValueError("No building found at the specified position.")
 
-        if building not in self.pois:
-            self.pois.append(building)
+        if building.id not in self.pois:
+            self.pois[building.id] = POIModel(
+                timestamp=time.time(),
+                id=robot_id,
+                building_id=building.id,
+            )
 
     # ================================================================
     # ENVIRONMENT MODEL - OBSTACLES
@@ -444,8 +533,12 @@ class MissionControl:
         if not isinstance(position, Position):
             raise TypeError("Expected a Position instance.")
 
-        if position not in self.obstacles:
-            self.obstacles.append(position)
+        if any(obstacle.position == position for obstacle in self.obstacles):
+            return
+
+        self.obstacles.append(
+            ObstacleModel(timestamp=time.time(), position=position)
+        )
 
     # ================================================================
     # UTILITIES - VALIDATION
