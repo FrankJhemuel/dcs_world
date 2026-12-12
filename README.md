@@ -4,6 +4,27 @@ A Python library and CoppeliaSim setup for simulating a fleet of drones that exp
 
 > **Note:** This project is under active development. Its structure and APIs may change.
 
+## Table of Contents
+- [dcs\_world](#dcs_world)
+  - [Table of Contents](#table-of-contents)
+  - [Overview](#overview)
+  - [Repository Layout](#repository-layout)
+  - [Setup](#setup)
+    - [Requirements](#requirements)
+    - [Installation](#installation)
+    - [CoppeliaSim Python Interpreter](#coppeliasim-python-interpreter)
+    - [Attaching the Scripts](#attaching-the-scripts)
+  - [Running](#running)
+    - [Mission Control Menu](#mission-control-menu)
+  - [Drone Behavior](#drone-behavior)
+    - [Navigation and Obstacle Avoidance](#navigation-and-obstacle-avoidance)
+  - [Communication](#communication)
+  - [Configuration](#configuration)
+  - [Development](#development)
+    - [Troubleshooting](#troubleshooting)
+  - [Current Limitations](#current-limitations)
+
+
 ## Overview
 
 The system runs as several independent processes that communicate over a ZeroMQ publish/subscribe broker:
