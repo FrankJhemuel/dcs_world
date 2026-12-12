@@ -91,9 +91,9 @@ def set_target_pose(pose, target_handle):
     )
 
 
-# ------------------------------------------------------------
-# Robot callbacks
-# ------------------------------------------------------------
+# ----------------------------------------------------------
+# ROBOT CALLBACKS
+# ----------------------------------------------------------
 
 def on_reset_pose(msg: Pose):
     """Reset the drone pose."""
@@ -136,9 +136,9 @@ def on_deactivate(msg: RobotDeactivationMessage):
 
     publish_status()
 
-# ------------------------------------------------------------
-# Exploration callbacks
-# ------------------------------------------------------------
+# ----------------------------------------------------------
+# EXPLORATION CALLBACKS
+# ----------------------------------------------------------
 
 
 def on_exploration_request(msg: ExplorationTaskMessage):
@@ -153,9 +153,9 @@ def on_exploration_request(msg: ExplorationTaskMessage):
         f"{response.status.name}"
     )
 
-# ------------------------------------------------------------
-# Monitoring callbacks
-# ------------------------------------------------------------
+# ----------------------------------------------------------
+# MONITORING CALLBACKS
+# ----------------------------------------------------------
 
 
 def on_monitoring_request(msg: MonitoringTaskMessage):
@@ -184,9 +184,9 @@ def initialize_handles():
 
 def initialize_pubsub():
 
-    # --------------------------------------------------------
-    # Subscribers
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # SUBSCRIBERS
+    # ------------------------------------------------------
 
     # Reset pose
     self.reset_pose_sub = Subscriber(
@@ -223,9 +223,9 @@ def initialize_pubsub():
         callback=on_monitoring_request,
     )
 
-    # --------------------------------------------------------
-    # Publishers
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # PUBLISHERS
+    # ------------------------------------------------------
 
     # NOTE: No handshake on drone publishers. A handshake blocks the
     # simulation thread (up to 10 s per publisher) and raises if mission
@@ -260,9 +260,9 @@ def initialize_pubsub():
         topic=f"{self.drone.id}.{MONITORING_RESPONSE_TOPIC_EXT}",
     )
 
-    # --------------------------------------------------------
-    # Register endpoints
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # REGISTER ENDPOINTS
+    # ------------------------------------------------------
 
     self.subscribers = [
         self.reset_pose_sub,
@@ -532,9 +532,9 @@ def sysCall_init():
     global sim
     sim = require("sim")
 
-    # --------------------------------------------------------
-    # Global Variables
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # GLOBAL VARIABLES
+    # ------------------------------------------------------
     self.obstacles = []
     self.obstacle_memory = []  # list of (sim time, ObstaclePoint)
     self.detected_buildings = set()
@@ -545,15 +545,15 @@ def sysCall_init():
     self.detection_timer = 0.0
     self.last_status_time = float("-inf")
 
-    # --------------------------------------------------------
-    # Initialize handles
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # INITIALIZE HANDLES
+    # ------------------------------------------------------
 
     initialize_handles()
 
-    # --------------------------------------------------------
-    # Object references
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # OBJECT REFERENCES
+    # ------------------------------------------------------
 
     self.drone_handle = sim.getObject("..")
     self.target_handle = sim.getObject("../target")
@@ -593,9 +593,9 @@ def sysCall_init():
         True,
     )
 
-    # --------------------------------------------------------
-    # Robot identification
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # ROBOT IDENTIFICATION
+    # ------------------------------------------------------
 
     # Use the alias assigned by the base (e.g. "drone_3") so the drone's
     # topics always match the names the base uses. Fall back to the shared
@@ -609,9 +609,9 @@ def sysCall_init():
 
     print(f"[Drone ID] {robot_id}")
 
-    # --------------------------------------------------------
-    # Initial pose
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # INITIAL POSE
+    # ------------------------------------------------------
 
     position = sim.getObjectPosition(
         self.drone_handle,
@@ -630,9 +630,9 @@ def sysCall_init():
         yaw=orientation[2],
     )
 
-    # --------------------------------------------------------
-    # Drone initialization
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # DRONE INITIALIZATION
+    # ------------------------------------------------------
 
     # The drone starts at the base's deployment point, so that is its base.
     self.drone = Drone(
@@ -647,9 +647,9 @@ def sysCall_init():
     # Initial state: stored
     self.active = False
 
-    # --------------------------------------------------------
-    # Communication initialization
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # COMMUNICATION INITIALIZATION
+    # ------------------------------------------------------
 
     initialize_pubsub()
 
@@ -699,9 +699,9 @@ def sysCall_actuation():
     publish_pending_exploration_response()
     publish_pending_monitoring_response()
 
-    # --------------------------------------------------------
-    # Update target visualization
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # UPDATE TARGET VISUALIZATION
+    # ------------------------------------------------------
 
     set_target_pose(
         self.drone.pose,

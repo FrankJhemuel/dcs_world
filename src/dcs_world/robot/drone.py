@@ -775,9 +775,9 @@ class Drone(Robot):
                     round(obstacle.position.y, 1),
                 ))
 
-        # ----------------------------------------------------
-        # Normal navigation (potential field + going around)
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # NORMAL NAVIGATION (POTENTIAL FIELD + GOING AROUND)
+        # --------------------------------------------------
 
         if self._escape_phase is None:
 
@@ -823,9 +823,9 @@ class Drone(Robot):
 
             return False
 
-        # ----------------------------------------------------
-        # Escape phase 1: climb in place
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # ESCAPE PHASE 1: CLIMB IN PLACE
+        # --------------------------------------------------
 
         if self._escape_phase == "climb":
 
@@ -855,9 +855,9 @@ class Drone(Robot):
 
             return False
 
-        # ----------------------------------------------------
-        # Escape phase 2: cross the trap at the escape altitude
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # ESCAPE PHASE 2: CROSS THE TRAP AT THE ESCAPE ALTITUDE
+        # --------------------------------------------------
 
         if self._escape_phase == "transit":
 
@@ -894,9 +894,9 @@ class Drone(Robot):
 
             return False
 
-        # ----------------------------------------------------
-        # Escape phase 3a: descend at the intersection, then resume
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # ESCAPE PHASE 3A: DESCEND AT THE INTERSECTION, THEN RESUME
+        # --------------------------------------------------
 
         if self._hop_xy is not None:
 
@@ -958,9 +958,9 @@ class Drone(Robot):
 
             return False
 
-        # ----------------------------------------------------
-        # Escape phase 3b: descend onto the target
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # ESCAPE PHASE 3B: DESCEND ONTO THE TARGET
+        # --------------------------------------------------
 
         # Something below the target (e.g. another drone hovering there):
         # the target is occupied, so accept it from directly above instead

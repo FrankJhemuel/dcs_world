@@ -232,9 +232,9 @@ def initialize_handles():
 
 def initialize_pubsub():
 
-    # --------------------------------------------------------
-    # Subscribers
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # SUBSCRIBERS
+    # ------------------------------------------------------
 
     robot_status_sub = Subscriber(
         topic=ROBOT_STATUS_TOPIC,
@@ -284,9 +284,9 @@ def initialize_pubsub():
         callback=on_monitoring_response,
     )
 
-    # --------------------------------------------------------
-    # Publishers
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # PUBLISHERS
+    # ------------------------------------------------------
 
     deploy_pub = Publisher(
         topic=DEPLOY_TOPIC,
@@ -296,9 +296,9 @@ def initialize_pubsub():
         topic=STORE_TOPIC,
     )
 
-    # --------------------------------------------------------
-    # Register endpoints
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # REGISTER ENDPOINTS
+    # ------------------------------------------------------
 
     subscribers.extend([
         robot_status_sub,
@@ -459,9 +459,9 @@ def deploy_drones_sequentially(drone_ids: list[str]) -> bool:
             )
             return False
 
-    # --------------------------------------------------------
-    # Deploy drones one by one
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # DEPLOY DRONES ONE BY ONE
+    # ------------------------------------------------------
 
     for index, drone_id in enumerate(drone_ids):
 
@@ -586,9 +586,9 @@ def execute_exploration_mission(drone_ids, exploration_area):
             print(f"[MissionControl] Unknown drone: {robot_id}")
             continue
 
-        # ------------------------------------------------
+        # --------------------------------------------------
         # DEPLOYMENT
-        # ------------------------------------------------
+        # --------------------------------------------------
 
         if drone.deployment_state != DeploymentState.DEPLOYED:
 
@@ -606,9 +606,9 @@ def execute_exploration_mission(drone_ids, exploration_area):
                 )
                 continue
 
-        # ------------------------------------------------
+        # --------------------------------------------------
         # EXPLORATION TASK ASSIGNMENT
-        # ------------------------------------------------
+        # --------------------------------------------------
 
         print(
             f"[MissionControl] Assigning exploration task "
@@ -620,9 +620,9 @@ def execute_exploration_mission(drone_ids, exploration_area):
             targets=assignments[robot_id],
         )
 
-        # ------------------------------------------------
+        # --------------------------------------------------
         # STAGGERED DEPLOYMENT DELAY
-        # ------------------------------------------------
+        # --------------------------------------------------
 
         if index < len(drone_ids) - 1:
 
@@ -1240,18 +1240,18 @@ def initialization():
 
     global mission_control
 
-    # --------------------------------------------------------
-    # Mission Control initialization
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # MISSION CONTROL INITIALIZATION
+    # ------------------------------------------------------
 
     # MissionControl generates its map from config/map_config.yaml, the same
     # file the CoppeliaSim map script uses, so building IDs match on both
     # sides. Do not override the seed here.
     mission_control = MissionControl()
 
-    # --------------------------------------------------------
-    # Communication initialization
-    # --------------------------------------------------------
+    # ------------------------------------------------------
+    # COMMUNICATION INITIALIZATION
+    # ------------------------------------------------------
 
     initialize_handles()
     initialize_pubsub()
@@ -1269,17 +1269,17 @@ def main():
 
     try:
 
-        # ----------------------------------------------------
-        # Initialization
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # INITIALIZATION
+        # --------------------------------------------------
 
         initialization()
 
         period = 1.0 / MISSION_CONTROL_FREQUENCY
 
-        # ----------------------------------------------------
-        # Start menu input thread
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # START MENU INPUT THREAD
+        # --------------------------------------------------
 
         menu_thread = threading.Thread(
             target=menu_input_loop,
@@ -1292,9 +1292,9 @@ def main():
             "[MissionControl] Connected and initialized."
         )
 
-        # ----------------------------------------------------
-        # Main execution loop
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # MAIN EXECUTION LOOP
+        # --------------------------------------------------
 
         running = True
 
@@ -1330,9 +1330,9 @@ def main():
 
     finally:
 
-        # ----------------------------------------------------
-        # Cleanup
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # CLEANUP
+        # --------------------------------------------------
 
         cleanup_pubsub()
 

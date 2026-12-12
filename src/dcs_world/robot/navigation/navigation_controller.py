@@ -190,9 +190,9 @@ class NavigationController:
             vx_world *= scale
             vy_world *= scale
 
-        # --------------------------------------------------------
-        # Obstacle avoidance (repulsive potential field)
-        # --------------------------------------------------------
+        # --------------------------------------------------
+        # OBSTACLE AVOIDANCE (REPULSIVE POTENTIAL FIELD)
+        # --------------------------------------------------
 
         attraction_x, attraction_y = vx_world, vy_world
         repulsion_x, repulsion_y = 0.0, 0.0
@@ -277,9 +277,9 @@ class NavigationController:
         vx_world += repulsion_x
         vy_world += repulsion_y
 
-        # --------------------------------------------------------
-        # Going around (tangential field)
-        # --------------------------------------------------------
+        # --------------------------------------------------
+        # GOING AROUND (TANGENTIAL FIELD)
+        # --------------------------------------------------
         # Repulsion alone only pushes straight back, so an obstacle between
         # the drone and its target cancels the attraction and the drone stalls
         # (local minimum). When the obstacle is in the way, push sideways along
@@ -351,9 +351,9 @@ class NavigationController:
             vx_world += tangential * edge_x
             vy_world += tangential * edge_y
 
-        # --------------------------------------------------------
-        # Limit horizontal speed magnitude
-        # --------------------------------------------------------
+        # --------------------------------------------------
+        # LIMIT HORIZONTAL SPEED MAGNITUDE
+        # --------------------------------------------------
 
         speed = math.hypot(vx_world, vy_world)
 
@@ -362,9 +362,9 @@ class NavigationController:
             vx_world *= scale
             vy_world *= scale
 
-        # --------------------------------------------------------
-        # Convert world-frame velocity into the drone's body frame
-        # --------------------------------------------------------
+        # --------------------------------------------------
+        # CONVERT WORLD-FRAME VELOCITY INTO THE DRONE'S BODY FRAME
+        # --------------------------------------------------
 
         yaw = current_pose.yaw
 
