@@ -635,9 +635,9 @@ def execute_exploration_mission(drone_ids, exploration_area):
 
     print("\n[MissionControl] Exploration mission dispatched.")
 
-# ============================================================
-# MONITORING MANAGEMENT
-# ============================================================
+# * ============================================================
+# * MONITORING MANAGEMENT
+# * ============================================================
 
 # Monitoring task assignment
 

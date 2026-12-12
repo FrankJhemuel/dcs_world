@@ -23,16 +23,16 @@ class MissionControl:
     def __init__(self):
         """Initialize the mission control system and its managed entities."""
 
-        # ============================================================
-        # ROBOT MANAGEMENT
-        # ============================================================
+        # * ====================================================
+        # * ROBOT MANAGEMENT
+        # * ====================================================
 
         self.drones: dict[str, RobotModel] = {}
         self.ground_robots: dict[str, RobotModel] = {}
 
-        # ============================================================
-        # ENVIRONMENT MODEL
-        # ============================================================
+        # * ====================================================
+        # * ENVIRONMENT MODEL
+        # * ====================================================
 
         self.map = Map()
         self.map.generate_map()
@@ -45,17 +45,17 @@ class MissionControl:
             NavigationControllerConfig,
         ).cruise_altitude
 
-        # ============================================================
-        # ENVIRONMENTAL OBSERVATIONS
-        # ============================================================
+        # * ====================================================
+        # * ENVIRONMENTAL OBSERVATIONS
+        # * ====================================================
 
         self.civilians: list[CivilianModel] = []
         self.obstacles: dict[str, ObstacleModel] = {}
         self.pois: dict[str, POIModel] = {}
 
-    # ================================================================
-    # MISSION CONTROL
-    # ================================================================
+    # * ========================================================
+    # * MISSION CONTROL
+    # * ========================================================
 
     @property
     def all_robots(self) -> dict[str, RobotModel]:
@@ -85,9 +85,9 @@ class MissionControl:
             for obstacle_id in self.obstacles
         ]
 
-    # ===============================================================
-    # ROBOT MANAGEMENT - TASKS
-    # ================================================================
+    # * ========================================================
+    # * ROBOT MANAGEMENT - TASKS
+    # * ========================================================
 
     def get_available_robots_for_task(
         self,
@@ -116,9 +116,9 @@ class MissionControl:
             and (robot_type is None or robot.robot_type == robot_type)
         }
 
-    # ================================================================
-    # TASKS
-    # ================================================================
+    # * ========================================================
+    # * TASKS
+    # * ========================================================
 
     # ---------------------------------------------------------------
     # EXPLORATION
@@ -390,9 +390,9 @@ class MissionControl:
 
         return waypoints
     
-    # ================================================================
-    # ROBOT MANAGEMENT - DEPLOYMENT
-    # ================================================================
+    # * ========================================================
+    # * ROBOT MANAGEMENT - DEPLOYMENT
+    # * ========================================================
 
     def get_stored_robots(
         self,
@@ -443,9 +443,9 @@ class MissionControl:
             )
         }
 
-    # ================================================================
-    # ROBOT MANAGEMENT - REGISTRATION
-    # ================================================================
+    # * ========================================================
+    # * ROBOT MANAGEMENT - REGISTRATION
+    # * ========================================================
 
     def add_drone(self, drone: RobotModel) -> None:
         """Register a drone in the mission control system."""
@@ -513,9 +513,9 @@ class MissionControl:
                 "Invalid robot type. Must be 'Drone' or 'GroundRobot'."
             )
 
-    # ================================================================
-    # ENVIRONMENT MODEL - MAP GENERAT
-    # ================================================================
+    # * ========================================================
+    # * ENVIRONMENT MODEL - MAP GENERAT
+    # * ========================================================
 
     def generate_map(
         self,
@@ -527,9 +527,9 @@ class MissionControl:
             seed=seed
         )
 
-    # ================================================================
-    # ENVIRONMENT MODEL - POINTS OF INTEREST
-    # ================================================================
+    # * ========================================================
+    # * ENVIRONMENT MODEL - POINTS OF INTEREST
+    # * ========================================================
 
     def add_poi(self, position: Position, robot_id: str = "") -> None:
         """Register the building at the given position as a point of interest."""
@@ -549,9 +549,9 @@ class MissionControl:
                 building_id=building.id,
             )
 
-    # ================================================================
-    # ENVIRONMENT MODEL - OBSTACLES
-    # ================================================================
+    # * ========================================================
+    # * ENVIRONMENT MODEL - OBSTACLES
+    # * ========================================================
 
     def add_obstacle(self, position: Position, robot_id: str = "") -> None:
         """Register the map obstacle at the given position."""
@@ -571,9 +571,9 @@ class MissionControl:
                 obstacle_id=obstacle.id,
             )
 
-    # ================================================================
-    # UTILITIES - VALIDATION
-    # ================================================================
+    # * ========================================================
+    # * UTILITIES - VALIDATION
+    # * ========================================================
 
     @staticmethod
     def _validate_robot_type(robot_type: str | None) -> None:

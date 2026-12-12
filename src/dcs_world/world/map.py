@@ -214,9 +214,13 @@ class Map:
                 )
                 obstacle_index += 1
 
-    # * === CRUD ===
+    # * ========================================================
+    # * CRUD
+    # * ========================================================
 
-    # === OBSTACLES ===
+    # ------------------------------------------------------
+    # OBSTACLES
+    # ------------------------------------------------------
 
     def add_obstacle(self, obstacle: Obstacle) -> None:
         """Add an obstacle to the map (ignored if one is already there)."""
@@ -239,7 +243,9 @@ class Map:
                 return obstacle
         return None
 
-    # === BUILDINGS ===
+    # ------------------------------------------------------
+    # BUILDINGS
+    # ------------------------------------------------------
 
     def add_building(self, building: Building) -> None:
         """Add a building to the map."""
@@ -278,7 +284,9 @@ class Map:
                 return building
         return None
 
-    # === ROAD NETWORK ===
+    # ------------------------------------------------------
+    # ROAD NETWORK
+    # ------------------------------------------------------
 
     def add_road_intersection(self, intersection: Position) -> None:
         """Add an intersection to the road network."""

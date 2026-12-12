@@ -152,7 +152,9 @@ class Robot():
         """Clear the robot's observations list."""
         self.observations.clear()
 
-    # * ============= PROPERTIES =============
+    # * ========================================================
+    # * PROPERTIES
+    # * ========================================================
     
     @property
     def pose(self) -> Pose:
@@ -253,11 +255,13 @@ class Robot():
     def should_return_to_base(self) -> bool:
         return self.soc <= self.required_return_battery
 
-    # * ========================================
-    # * METHODS 
-    # * ========================================
+    # * ========================================================
+    # * METHODS
+    # * ========================================================
 
-    # * ============= PHYSICS =============
+    # ------------------------------------------------------
+    # PHYSICS
+    # ------------------------------------------------------
 
     def move(self, cmd_vel: Twist, dt: float) -> None:
         """Update robot pose using body-frame velocity commands."""
@@ -307,7 +311,9 @@ class Robot():
         # Store commanded velocity
         self._velocity = cmd_vel.copy()
 
-    # * ============= LIFECYCLE =============
+    # ------------------------------------------------------
+    # LIFECYCLE
+    # ------------------------------------------------------
 
     def deploy(self):
         if self.deployment_state != DeploymentState.STORED:
@@ -334,7 +340,9 @@ class Robot():
         self.status = RobotStatus.IDLE
         return True
 
-    # * ============= BATTERY =============
+    # ------------------------------------------------------
+    # BATTERY
+    # ------------------------------------------------------
     def deplete_battery(self, dist: float) -> None:
         """Deplete battery based on distance traveled."""
 
