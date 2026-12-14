@@ -3,7 +3,6 @@ import uuid
 import threading
 import queue
 
-from dcs_world.robot.utils.robot_status import RobotStatus
 from dcs_world.system import MissionControl
 from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
@@ -23,20 +22,22 @@ from dcs_world.communication.messages import (
     RobotManagementResponseMessage,
     ExplorationTaskMessage,
     ExplorationResponseMessage,
+    FormationSweepTaskMessage,
     RobotReturnCompletedMessage,
+    MonitoringReleaseMessage,
     MonitoringTaskMessage
 )
 
 from dcs_world.geometry import Pose
+from dcs_world.robot.formation import deployment_order, sort_members
+from dcs_world.system.deployment_queue import DeploymentQueue
+from dcs_world.system.monitoring import MonitoringManager
 
 # * ============================================================
 # * CONFIGURATION
 # * ============================================================
 
 MISSION_CONTROL_FREQUENCY = 5.0  # Hz
-
-DEPLOYMENT_STAGGER_DELAY = 5.0  # seconds
-DEPLOYMENT_TIMEOUT = 30.0       # seconds
 
 DEPLOY_TOPIC = "base.deploy"
 STORE_TOPIC = "base.store"
@@ -59,11 +60,18 @@ OBSTACLE_DETECTION_TOPIC = "drone_*.obstacle"
 
 mission_control = None
 
+# Non-blocking deployment of drones for every mission, and the persistent
+# monitoring missions (see dcs_world.system).
+deployments: DeploymentQueue | None = None
+monitoring: MonitoringManager | None = None
+
 subscribers = []
 publishers = []
 
 exploration_publishers = {}
 monitoring_publishers = {}
+release_publishers = {}
+formation_publishers = {}
 
 command_queue = queue.Queue()
 
@@ -171,6 +179,10 @@ def on_monitoring_response(msg: MonitoringResponseMessage):
     if msg.reason:
         print(f"[MissionControl] Reason: {msg.reason}")
 
+    # A drone that rejected, failed or completed no longer holds its
+    # station; the manager fills it.
+    monitoring.on_response(msg)
+
 # POI callbacks
 
 
@@ -226,6 +238,8 @@ def initialize_handles():
 
     exploration_publishers.clear()
     monitoring_publishers.clear()
+    release_publishers.clear()
+    formation_publishers.clear()
 
 # Publisher and subscriber initialization
 
@@ -346,6 +360,36 @@ def get_monitoring_publisher(robot_id: str) -> Publisher:
 
     return monitoring_publishers[robot_id]
 
+# Monitoring release publisher management
+
+
+def get_release_publisher(robot_id: str) -> Publisher:
+    """Get or create a monitoring release publisher for a drone."""
+
+    if robot_id not in release_publishers:
+
+        release_publishers[robot_id] = Publisher(
+            topic=f"{robot_id}.monitor.release",
+            handshake=True,
+        )
+
+    return release_publishers[robot_id]
+
+# Formation publisher management
+
+
+def get_formation_publisher(robot_id: str) -> Publisher:
+    """Get or create a formation sweep publisher for a drone."""
+
+    if robot_id not in formation_publishers:
+
+        formation_publishers[robot_id] = Publisher(
+            topic=f"{robot_id}.formation.request",
+            handshake=True,
+        )
+
+    return formation_publishers[robot_id]
+
 # Message reception
 
 
@@ -370,10 +414,18 @@ def cleanup_pubsub():
     for publisher in monitoring_publishers.values():
         publisher.close()
 
+    for publisher in formation_publishers.values():
+        publisher.close()
+
+    for publisher in release_publishers.values():
+        publisher.close()
+
     subscribers.clear()
     publishers.clear()
     exploration_publishers.clear()
     monitoring_publishers.clear()
+    release_publishers.clear()
+    formation_publishers.clear()
 
 # * ============================================================
 # * ROBOT MANAGEMENT
@@ -393,121 +445,47 @@ def request_deployment(robot_id: str):
         f"[MissionControl] Deployment requested: {robot_id}"
     )
 
-# Waiting
+# Deployment queue callbacks
 
 
-def wait_processing_messages(duration: float):
-    """Wait for a duration while still processing incoming messages."""
+def send_task(robot_id: str, message) -> None:
+    """Send a queued drone its task once it is deployed.
 
-    start_time = time.perf_counter()
+    Runs in the main loop, so a drone that never answers the publisher
+    handshake is reported instead of stopping Mission Control. A monitoring
+    station that is not taken up is filled again by the manager.
+    """
 
-    while time.perf_counter() - start_time < duration:
-        receive_messages()
-        time.sleep(0.1)
+    if isinstance(message, FormationSweepTaskMessage):
+        publisher, what = get_formation_publisher(robot_id), "Formation sweep"
 
-# Deployment confirmation
+    elif isinstance(message, MonitoringTaskMessage):
+        publisher, what = get_monitoring_publisher(robot_id), "Monitoring station"
 
+    else:
+        raise TypeError(f"Unknown task message: {type(message).__name__}")
 
-def wait_for_deployment(robot_id: str) -> bool:
-    """Wait until a drone reports that it has been deployed."""
+    try:
+        publisher.publish(message)
 
-    start_time = time.perf_counter()
+    except TimeoutError as error:
+        print(f"[MissionControl] {what} not sent to {robot_id}: {error}")
+        return
 
-    while time.perf_counter() - start_time < DEPLOYMENT_TIMEOUT:
-
-        receive_messages()
-
-        drone = mission_control.get_drone(robot_id)
-
-        if (
-            drone is not None
-            and drone.deployment_state == DeploymentState.DEPLOYED
-        ):
-            print(
-                f"[MissionControl] {robot_id} successfully deployed."
-            )
-            return True
-
-        time.sleep(0.1)
-
-    print(
-        f"[MissionControl] Deployment timeout: {robot_id}"
-    )
-
-    return False
-
-# Sequential deployment
+    print(f"[MissionControl] {what} sent to {robot_id}.")
 
 
-def deploy_drones_sequentially(drone_ids: list[str]) -> bool:
-    """Deploy drones sequentially with a stagger delay."""
+def release_monitor(robot_id: str, message: MonitoringReleaseMessage) -> None:
+    """Release a drone from its monitoring task (it flies home)."""
 
-    if not drone_ids:
-        print(
-            "[MissionControl] No drones selected."
-        )
-        return False
+    try:
+        get_release_publisher(robot_id).publish(message)
 
-    # Validate all selected drones before starting deployment.
-    for drone_id in drone_ids:
+    except TimeoutError as error:
+        print(f"[MissionControl] Release not sent to {robot_id}: {error}")
+        return
 
-        drone = mission_control.get_drone(drone_id)
-
-        if drone is None:
-            print(
-                f"[MissionControl] Drone not found: {drone_id}"
-            )
-            return False
-
-    # ------------------------------------------------------
-    # DEPLOY DRONES ONE BY ONE
-    # ------------------------------------------------------
-
-    for index, drone_id in enumerate(drone_ids):
-
-        drone = mission_control.get_drone(drone_id)
-
-        # Skip drones that are already deployed.
-        if drone.deployment_state == DeploymentState.DEPLOYED:
-
-            print(
-                f"[MissionControl] {drone_id} is already deployed."
-            )
-
-            continue
-
-        print(
-            f"\n[MissionControl] Deploying {drone_id} "
-            f"({index + 1}/{len(drone_ids)})..."
-        )
-
-        request_deployment(drone_id)
-
-        # Wait for deployment confirmation.
-        if not wait_for_deployment(drone_id):
-
-            print(
-                "[MissionControl] Deployment sequence aborted."
-            )
-
-            return False
-
-        # Stagger the next deployment.
-        if index < len(drone_ids) - 1:
-
-            print(
-                f"[MissionControl] Waiting "
-                f"{DEPLOYMENT_STAGGER_DELAY:.1f}s "
-                f"before deploying the next drone..."
-            )
-
-            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
-
-    print(
-        "\n[MissionControl] All selected drones are deployed."
-    )
-
-    return True
+    print(f"[MissionControl] {robot_id} released from monitoring.")
 
 # Storage
 
@@ -562,188 +540,161 @@ def assign_exploration_task(
         f"Targets: {len(targets)}"
     )
 
-# Exploration mission execution
+# Formation sweep execution
 
 
-def execute_exploration_mission(drone_ids, exploration_area):
-    """Stagger drone deployment and assign tasks individually."""
+def deployment_pad(drone_ids):
+    """The deployment point (x, y): the home of the members, as reported."""
 
-    try:
-        assignments = mission_control.plan_exploration_mission(
-            drone_ids=drone_ids,
-            exploration_area=exploration_area,
-        )
-
-    except (ValueError, KeyError) as error:
-        print(f"[MissionControl] Planning failed: {error}")
-        return
-
-    for index, robot_id in enumerate(drone_ids):
-
+    for robot_id in drone_ids:
         drone = mission_control.get_drone(robot_id)
 
-        if drone is None:
-            print(f"[MissionControl] Unknown drone: {robot_id}")
-            continue
+        if drone is not None and drone.base_location is not None:
+            return (drone.base_location.x, drone.base_location.y)
 
-        # --------------------------------------------------
-        # DEPLOYMENT
-        # --------------------------------------------------
+    return None
 
-        if drone.deployment_state != DeploymentState.DEPLOYED:
 
-            print(
-                f"\n[MissionControl] Deploying "
-                f"{robot_id} ({index + 1}/{len(drone_ids)})..."
-            )
+def execute_formation_mission(drone_ids, area):
+    """Queue the members for deployment, each with the formation sweep.
 
-            request_deployment(robot_id)
+    Every member gets the same task: the area and the full member list. The
+    drones work out their rows and keep formation themselves (see
+    dcs_world.robot.formation). Rows go by rank (sorted IDs); deployment goes
+    farthest start first, one at a time with the pad clear (see
+    DeploymentQueue), so no drone is spawned into one waiting at its start.
+    Members already deployed get the task straight away.
+    """
 
-            if not wait_for_deployment(robot_id):
-                print(
-                    f"[MissionControl] Skipping {robot_id}: "
-                    "deployment unsuccessful."
-                )
-                continue
+    members = sort_members(drone_ids)
+    pad = deployment_pad(members)
 
-        # --------------------------------------------------
-        # EXPLORATION TASK ASSIGNMENT
-        # --------------------------------------------------
-
+    if pad is not None:
+        deploy_order = deployment_order(
+            area, members, pad, mission_control.map.config
+        )
+    else:
         print(
-            f"[MissionControl] Assigning exploration task "
-            f"to {robot_id}..."
+            "[MissionControl] Warning: deployment point unknown; "
+            "deploying in rank order."
         )
+        deploy_order = members
 
-        assign_exploration_task(
-            robot_id=robot_id,
-            targets=assignments[robot_id],
-        )
+    task_id = uuid.uuid4().hex
 
-        # --------------------------------------------------
-        # STAGGERED DEPLOYMENT DELAY
-        # --------------------------------------------------
+    message = FormationSweepTaskMessage(
+        task_id=task_id,
+        members=members,
+        area=list(area),
+        altitude=mission_control.cruise_altitude,
+    )
 
-        if index < len(drone_ids) - 1:
+    print(
+        f"\n[MissionControl] Formation sweep {task_id} | "
+        f"Members: {members} | Area: {area} | "
+        f"Deployment order: {deploy_order}"
+    )
 
-            print(
-                f"[MissionControl] Waiting "
-                f"{DEPLOYMENT_STAGGER_DELAY}s before next deployment..."
-            )
-
-            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
-
-    print("\n[MissionControl] Exploration mission dispatched.")
+    # A member that is never deployed is dropped by the others after their
+    # assembly timeout.
+    for robot_id in deploy_order:
+        deployments.add(robot_id, message, owner=f"sweep:{task_id}")
 
 # * ============================================================
 # * MONITORING MANAGEMENT
 # * ============================================================
 
-# Monitoring task assignment
+
+def describe_missions():
+    """Print the active monitoring tasks. False if there are none."""
+
+    if not monitoring.missions:
+        print("[MissionControl] No active monitoring tasks.")
+        return False
+
+    print("\n Task | Area                      | Drones | On station")
+    print(" -----+---------------------------+--------+-----------")
+
+    for mission in monitoring.missions.values():
+        holding = sum(
+            station.occupant is not None
+            and monitoring.on_station(station.occupant, station)
+            for station in mission.stations
+        )
+        area = "(" + ", ".join(f"{v:g}" for v in mission.area) + ")"
+
+        print(
+            f" {mission.mission_id:4d} | {area:25s} | "
+            f"{mission.n:6d} | {holding:6d}"
+        )
+
+        for k, station in enumerate(mission.stations):
+            for role, drone_id in (("", station.occupant),
+                                   (" (relief)", station.incoming)):
+                if drone_id is None:
+                    continue
+                drone = mission_control.get_drone(drone_id)
+                soc = f"{drone.soc:.1f}%" if drone is not None else "?"
+                print(
+                    f"        point {k + 1} ({station.point.x:g}, "
+                    f"{station.point.y:g}): {drone_id}{role} {soc}"
+                )
+
+            if station.occupant is None and station.incoming is None:
+                print(
+                    f"        point {k + 1} ({station.point.x:g}, "
+                    f"{station.point.y:g}): uncovered"
+                )
+
+    return True
 
 
-def assign_monitoring_task(
-    robot_id: str,
-    target: Pose,
-):
-    """Assign a monitoring task to a drone."""
+def prompt_number_of_drones(options, minimum=1):
+    """Ask for a number of drones among the feasible options (Enter = max).
 
-    drone = mission_control.get_drone(robot_id)
+    None if the input is invalid or no option is feasible.
+    """
 
-    if drone is None:
-        print(f"[MissionControl] Drone not found: {robot_id}")
-        return
+    feasible = [option.n for option in options if option.feasible]
 
-    task_id = uuid.uuid4().hex
+    if not feasible:
+        print(
+            "\n[MissionControl] No number of drones is possible with the "
+            "current charge."
+        )
 
-    message = MonitoringTaskMessage(
-        task_id=task_id,
-        target=target,
-    )
+        if options:
+            for drone_id, (soc, needed) in options[-1].ineligible.items():
+                print(f"  {drone_id}: {soc:.1f}% (needs {needed:.1f}%)")
 
-    publisher = get_monitoring_publisher(robot_id)
+        return None
 
-    publisher.publish(message)
+    max_n = max(feasible)
+    low = min(minimum, min(feasible))
 
-    print(
-        f"[MissionControl] Monitoring task assigned | "
-        f"Task: {task_id} | "
-        f"Drone: {robot_id}"
-    )
-
-# Monitoring mission execution
-
-
-def execute_monitoring_mission(drone_ids, monitoring_area):
-    """Stagger drone deployment and assign monitoring tasks individually."""
+    choice = input(
+        f"\nNumber of drones [{low}-{max_n}, Enter = {max_n}]: "
+    ).strip()
 
     try:
-        assignments = mission_control.plan_monitoring_mission(
-            drone_ids=drone_ids,
-            area_of_interest=monitoring_area,
-        )
+        n = int(choice) if choice else max_n
 
-    except (ValueError, KeyError) as error:
-        print(f"[MissionControl] Planning failed: {error}")
-        return
+    except ValueError:
+        print("[MissionControl] Invalid number of drones.")
+        return None
 
-    for index, robot_id in enumerate(drone_ids):
-
-        drone = mission_control.get_drone(robot_id)
-
-        if drone is None:
-            print(f"[MissionControl] Unknown drone: {robot_id}")
-            continue
-
-        # CHECK MONITORING TARGET
-        target = assignments.get(robot_id)
-
-        if target is None:
-            print(
-                f"[MissionControl] Skipping {robot_id}: "
-                "no monitoring waypoint."
-            )
-            continue
-
-        # DEPLOYMENT
-        if drone.deployment_state != DeploymentState.DEPLOYED:
-
-            print(
-                f"\n[MissionControl] Deploying "
-                f"{robot_id} ({index + 1}/{len(drone_ids)})..."
-            )
-
-            request_deployment(robot_id)
-
-            if not wait_for_deployment(robot_id):
-                print(
-                    f"[MissionControl] Skipping {robot_id}: "
-                    "deployment unsuccessful."
-                )
-                continue
-
-        # MONITORING TASK ASSIGNMENT
+    if n != 0 and n not in feasible:
         print(
-            f"[MissionControl] Assigning monitoring task "
-            f"to {robot_id}..."
+            f"[MissionControl] {n} drones is not possible with the "
+            f"current charge."
         )
+        return None
 
-        assign_monitoring_task(
-            robot_id=robot_id,
-            target=target,
-        )
+    if n == 0 and minimum > 0:
+        print("[MissionControl] Invalid number of drones.")
+        return None
 
-        # STAGGERED DEPLOYMENT DELAY
-        if index < len(drone_ids) - 1:
-
-            print(
-                f"[MissionControl] Waiting "
-                f"{DEPLOYMENT_STAGGER_DELAY}s before next deployment..."
-            )
-
-            wait_processing_messages(DEPLOYMENT_STAGGER_DELAY)
-
-    print("\n[MissionControl] Monitoring mission dispatched.")
+    return n
 
 # * ============================================================
 # * MENU INTERFACE
@@ -765,12 +716,17 @@ def display_robots():
 
     for robot in robots.values():
 
+        mission = monitoring.mission_of(robot.id)
+        serving = (
+            f" (monitoring task {mission.mission_id})" if mission else ""
+        )
+
         print(
             f"ID: {robot.id} | "
             f"Type: {robot.robot_type} | "
             f"Status: {robot.status.name} | "
             f"Deployment: {robot.deployment_state.name} | "
-            f"Task: {robot.task_status.name} | "
+            f"Task: {robot.task_status.name}{serving} | "
             f"SoC: {robot.soc:.1f}%"
         )
 
@@ -870,64 +826,13 @@ def menu_assign_exploration():
         targets=[target],
     )
 
-# Exploration planning menu
+# Formation sweep planning menu
 
 
-def menu_plan_exploration():
-    """Collect drone selection and exploration area."""
+def prompt_area(kind: str):
+    """Ask for the entire map or a custom area. None if the input is invalid."""
 
-    print("\n========== PLAN EXPLORATION ==========")
-
-    # DRONE SELECTION
-
-    drone_ids_input = input(
-        "Select drones (e.g. 1,2,3,4,5) [Enter = all available]: "
-    ).strip()
-
-    if drone_ids_input:
-
-        try:
-            drone_ids = [
-                f"drone_{int(drone_id.strip())}"
-                for drone_id in drone_ids_input.split(",")
-                if drone_id.strip()
-            ]
-
-            if len(drone_ids) != len(set(drone_ids)):
-                print("[MissionControl] Duplicate drone IDs.")
-                return
-
-        except ValueError:
-            print("[MissionControl] Invalid drone selection.")
-            return
-
-    else:
-
-        drone_ids = [
-            drone.id
-            for drone in mission_control.drones.values()
-            if (
-                drone.deployment_state == DeploymentState.STORED
-                and drone.status == RobotStatus.IDLE
-            )
-        ]
-
-        if not drone_ids:
-            print("[MissionControl] No available drones to deploy.")
-            return
-
-        print(
-            f"[MissionControl] Automatically selected "
-            f"{len(drone_ids)} available drones: {drone_ids}"
-        )
-
-    if not drone_ids:
-        print("[MissionControl] No drones selected.")
-        return
-
-    # EXPLORATION AREA SELECTION
-
-    print("\nExploration area:")
+    print(f"\n{kind} area:")
     print("1. Entire map")
     print("2. Custom area")
 
@@ -935,140 +840,245 @@ def menu_plan_exploration():
         area_choice = input("Select area: ").strip()
 
         if area_choice == "1":
+            return mission_control.get_exploration_bounds()
 
-            exploration_area = mission_control.get_exploration_bounds()
-
-        elif area_choice == "2":
-
+        if area_choice == "2":
             x_min = float(input("Area X minimum: "))
             x_max = float(input("Area X maximum: "))
             y_min = float(input("Area Y minimum: "))
             y_max = float(input("Area Y maximum: "))
 
-            exploration_area = (
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-            )
-
-        else:
-            print("[MissionControl] Invalid area selection.")
-            return
-
-        print(
-            f"\n[MissionControl] Selected drones: {drone_ids}"
-        )
-        print(
-            f"[MissionControl] Exploration area: {exploration_area}"
-        )
+            return (x_min, x_max, y_min, y_max)
 
     except ValueError:
-        print("[MissionControl] Invalid input.")
+        pass
+
+    print("[MissionControl] Invalid area selection.")
+    return None
+
+
+def display_sweep_options(options):
+    """Show, per formation size, the charge needed and who has it."""
+
+    print(
+        "\n Drones | Charge needed | Eligible | Ineligible (charge)"
+    )
+    print(" -------+---------------+----------+--------------------")
+
+    for option in options:
+        marker = "" if option.feasible else "   (not enough drones)"
+
+        # No candidate to estimate for: only the task's own drones are listed.
+        needed = (
+            "–" if option.required_soc is None
+            else f"{option.required_soc:.1f}%"
+        )
+
+        print(
+            f" {option.n:6d} | {needed:>13s} | "
+            f"{len(option.eligible):8d} | {len(option.ineligible):8d}{marker}"
+        )
+
+
+def menu_plan_formation_sweep():
+    """Collect the sweep area and the number of drones."""
+
+    print("\n========== PLAN FORMATION SWEEP ==========")
+
+    # AREA SELECTION (first: the charge needed depends on it)
+
+    area = prompt_area("Sweep")
+
+    if area is None:
         return
 
+    try:
+        options = mission_control.sweep_options(area)
+
+    except ValueError as error:
+        print(f"[MissionControl] {error}")
+        return
+
+    if not options:
+        print("[MissionControl] No drones available (stored or idle).")
+        return
+
+    feasible = [option.n for option in options if option.feasible]
+
+    display_sweep_options(options)
+
+    if not feasible:
+        print(
+            "\n[MissionControl] No formation size has enough drones "
+            "with enough charge."
+        )
+
+        for drone_id, (soc, needed) in options[-1].ineligible.items():
+            print(f"  {drone_id}: {soc:.1f}% (needs {needed:.1f}%)")
+
+        return
+
+    max_n = max(feasible)
+
+    # NUMBER OF DRONES
+
+    choice = input(
+        f"\nNumber of drones [{min(feasible)}-{max_n}, Enter = {max_n}]: "
+    ).strip()
+
+    try:
+        n = int(choice) if choice else max_n
+
+    except ValueError:
+        print("[MissionControl] Invalid number of drones.")
+        return
+
+    if n not in feasible:
+        print(
+            f"[MissionControl] A formation of {n} is not possible "
+            f"with the current charge."
+        )
+        return
+
+    option = next(option for option in options if option.n == n)
+    drone_ids = option.eligible[:n]
+
+    print(
+        f"\n[MissionControl] Selected drones: {drone_ids} "
+        f"(each needs about {option.required_soc:.1f}%)"
+    )
+
+    if option.ineligible:
+        print("[MissionControl] Not enough charge:")
+
+        for drone_id, (soc, needed) in option.ineligible.items():
+            print(f"  {drone_id}: {soc:.1f}% (needs {needed:.1f}%)")
+
+    print(f"[MissionControl] Sweep area: {area}")
+
     command_queue.put((
-        "plan_exploration",
-        (drone_ids, exploration_area),
+        "plan_formation",
+        (drone_ids, area),
     ))
 
-# Monitoring planning menu
+# Monitoring menus
 
 
 def menu_plan_monitoring():
-    """Collect drone selection and monitoring area."""
+    """Collect the monitoring area and the number of drones."""
 
     print("\n========== PLAN MONITORING ==========")
 
-    drone_ids_input = input(
-        "Select drones (e.g. 1,2,3,4,5) [Enter = all available]: "
-    ).strip()
+    area = prompt_area("Monitoring")
 
-    if drone_ids_input:
-
-        try:
-            drone_ids = [
-                f"drone_{int(drone_id.strip())}"
-                for drone_id in drone_ids_input.split(",")
-                if drone_id.strip()
-            ]
-
-            if len(drone_ids) != len(set(drone_ids)):
-                print("[MissionControl] Duplicate drone IDs.")
-                return
-
-        except ValueError:
-            print("[MissionControl] Invalid drone selection.")
-            return
-
-    else:
-
-        drone_ids = [
-            drone.id
-            for drone in mission_control.drones.values()
-            if (
-                drone.deployment_state == DeploymentState.STORED
-                and drone.status == RobotStatus.IDLE
-            )
-        ]
-
-        if not drone_ids:
-            print("[MissionControl] No available drones to deploy.")
-            return
-
-        print(
-            f"[MissionControl] Automatically selected "
-            f"{len(drone_ids)} available drones: {drone_ids}"
-        )
-
-    if not drone_ids:
-        print("[MissionControl] No drones selected.")
+    if area is None:
         return
-
-    print("\nMonitoring area:")
-    print("1. Entire map")
-    print("2. Custom area")
 
     try:
-        area_choice = input("Select area: ").strip()
+        options = monitoring.monitoring_options(area)
 
-        if area_choice == "1":
-
-            monitoring_area = mission_control.get_exploration_bounds()
-
-        elif area_choice == "2":
-
-            x_min = float(input("Area X minimum: "))
-            x_max = float(input("Area X maximum: "))
-            y_min = float(input("Area Y minimum: "))
-            y_max = float(input("Area Y maximum: "))
-
-            monitoring_area = (
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-            )
-
-        else:
-            print("[MissionControl] Invalid area selection.")
-            return
-
-        print(
-            f"\n[MissionControl] Selected drones: {drone_ids}"
-        )
-        print(
-            f"[MissionControl] Monitoring area: {monitoring_area}"
-        )
-
-    except ValueError:
-        print("[MissionControl] Invalid input.")
+    except ValueError as error:
+        print(f"[MissionControl] {error}")
         return
 
-    command_queue.put((
-        "plan_monitoring",
-        (drone_ids, monitoring_area),
-    ))
+    if not options:
+        print("[MissionControl] No drones available (stored or idle).")
+        return
+
+    display_sweep_options(options)
+
+    n = prompt_number_of_drones(options)
+
+    if n is None:
+        return
+
+    print(
+        f"\n[MissionControl] Monitoring area: {area} with {n} drones. "
+        "Mission Control keeps the stations covered, relieving drones "
+        "before their battery runs low."
+    )
+
+    command_queue.put(("plan_monitoring", (area, n)))
+
+
+def prompt_mission_id():
+    """List the monitoring tasks and ask for one. None if invalid."""
+
+    if not describe_missions():
+        return None
+
+    try:
+        mission_id = int(input("\nMonitoring task: ").strip())
+
+    except ValueError:
+        print("[MissionControl] Invalid task.")
+        return None
+
+    if mission_id not in monitoring.missions:
+        print(f"[MissionControl] No monitoring task {mission_id}.")
+        return None
+
+    return mission_id
+
+
+def menu_modify_monitoring():
+    """Change the number of drones of a monitoring task (0 ends it)."""
+
+    print("\n========== MODIFY MONITORING TASK ==========")
+
+    mission_id = prompt_mission_id()
+
+    if mission_id is None:
+        return
+
+    mission = monitoring.missions[mission_id]
+
+    try:
+        options = monitoring.monitoring_options(
+            mission.area, keep=mission.drones()
+        )
+
+    except ValueError as error:
+        print(f"[MissionControl] {error}")
+        return
+
+    print(
+        f"\nMonitoring task {mission_id}: {mission.n} drones. "
+        "Its own drones count as eligible."
+    )
+    display_sweep_options(options)
+
+    n = prompt_number_of_drones(options, minimum=0)
+
+    if n is None:
+        return
+
+    if n == mission.n:
+        print("[MissionControl] No change.")
+        return
+
+    command_queue.put(("modify_monitoring", (mission_id, n)))
+
+
+def menu_end_monitoring():
+    """End a monitoring task: all its drones fly home."""
+
+    print("\n========== END MONITORING TASK ==========")
+
+    mission_id = prompt_mission_id()
+
+    if mission_id is None:
+        return
+
+    confirm = input(
+        f"End monitoring task {mission_id}? Its drones fly home [y/N]: "
+    ).strip().lower()
+
+    if confirm != "y":
+        print("[MissionControl] Cancelled.")
+        return
+
+    command_queue.put(("end_monitoring", mission_id))
 
 
 # Main menu
@@ -1085,10 +1095,12 @@ def display_menu():
     print("2. Assign exploration task")
     print("3. Request drone deployment")
     print("4. Request drone storage")
-    print("5. Plan and assign exploration mission")
+    print("5. Plan formation sweep (exploration)")
     print("6. List registered points of interest (POIs)")
-    print("7. Plan and assign monitoring mission")
+    print("7. Plan monitoring mission")
     print("8. List detected obstacles")
+    print("9. Modify monitoring task")
+    print("10. End monitoring task")
     print("0. Exit")
     print("========================================")
 
@@ -1151,7 +1163,7 @@ def menu_input_loop():
 
         elif choice == "5":
 
-            menu_plan_exploration()
+            menu_plan_formation_sweep()
 
         elif choice == "6":
 
@@ -1164,6 +1176,14 @@ def menu_input_loop():
         elif choice == "8":
 
             display_obstacles()
+
+        elif choice == "9":
+
+            menu_modify_monitoring()
+
+        elif choice == "10":
+
+            menu_end_monitoring()
 
         else:
             print("[MissionControl] Invalid option.")
@@ -1210,23 +1230,57 @@ def process_commands():
 
             request_storage(args)
 
-        elif command == "plan_exploration":
+        elif command == "plan_formation":
 
-            drone_ids, exploration_area = args
+            drone_ids, area = args
 
-            execute_exploration_mission(
+            execute_formation_mission(
                 drone_ids=drone_ids,
-                exploration_area=exploration_area,
+                area=area,
             )
 
         elif command == "plan_monitoring":
 
-            drone_ids, monitoring_area = args
+            area, n = args
 
-            execute_monitoring_mission(
-                drone_ids=drone_ids,
-                monitoring_area=monitoring_area,
+            try:
+                mission = monitoring.create(area, n)
+
+            except ValueError as error:
+                print(f"[MissionControl] {error}")
+                continue
+
+            print(
+                f"[MissionControl] Monitoring task {mission.mission_id} "
+                f"created: {n} stations."
             )
+
+        elif command == "modify_monitoring":
+
+            mission_id, n = args
+
+            try:
+                monitoring.resize(mission_id, n)
+
+            except ValueError as error:
+                print(f"[MissionControl] {error}")
+                continue
+
+            print(
+                f"[MissionControl] Monitoring task {mission_id} "
+                + (f"now uses {n} drones." if n else "ended.")
+            )
+
+        elif command == "end_monitoring":
+
+            try:
+                monitoring.end(args)
+
+            except ValueError as error:
+                print(f"[MissionControl] {error}")
+                continue
+
+            print(f"[MissionControl] Monitoring task {args} ended.")
 
     return True
 
@@ -1238,7 +1292,7 @@ def process_commands():
 def initialization():
     """Initialize Mission Control and communication."""
 
-    global mission_control
+    global mission_control, deployments, monitoring
 
     # ------------------------------------------------------
     # MISSION CONTROL INITIALIZATION
@@ -1248,6 +1302,20 @@ def initialization():
     # file the CoppeliaSim map script uses, so building IDs match on both
     # sides. Do not override the seed here.
     mission_control = MissionControl()
+
+    deployments = DeploymentQueue(
+        mission_control,
+        mission_control.formation_config,
+        deploy=request_deployment,
+        send=send_task,
+        store=request_storage,
+    )
+
+    monitoring = MonitoringManager(
+        mission_control,
+        deployments,
+        release=release_monitor,
+    )
 
     # ------------------------------------------------------
     # COMMUNICATION INITIALIZATION
@@ -1307,6 +1375,11 @@ def main():
 
             # Process user commands.
             running = process_commands()
+
+            # Deploy queued drones and keep the monitoring stations covered.
+            now = time.perf_counter()
+            deployments.tick(now)
+            monitoring.tick(now)
 
             # Maintain execution frequency.
             elapsed = time.perf_counter() - loop_start

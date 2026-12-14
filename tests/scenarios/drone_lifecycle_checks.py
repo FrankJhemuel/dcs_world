@@ -11,11 +11,23 @@ Covers:
 - storing a drone mid-task reports the task as FAILED;
 - a completed exploration reports COMPLETED, then the drone flies back to
   its base, starts CHARGING and signals return completion;
+- deploying a drone that is still charging stops the charging, so it can
+  accept a formation sweep; low battery during a sweep reports FAILED and
+  publishes LEFT to the other members;
+- monitoring is persistent: the drone holds its station (no COMPLETED on
+  arrival), uses charge at the hover rate only while holding, accepts a new
+  station with the same task ID and rejects another task, and on release
+  reports COMPLETED, leaves along the street, flies home and starts CHARGING;
 - PathPlanner (A*, blocked roads, obstacle tolerance), default Robot pose, GroundRobot import,
   Twist.copy independence, and that both mission control modules import.
 """
 
-from dcs_world.communication.messages import ExplorationTaskMessage, MonitoringTaskMessage
+from dcs_world.communication.messages import (
+    ExplorationTaskMessage,
+    FormationMemberState,
+    FormationSweepTaskMessage,
+    MonitoringTaskMessage,
+)
 from dcs_world.geometry import Pose, Position, Twist
 from dcs_world.robot.drone import Drone
 from dcs_world.robot.ground_robot import GroundRobot
@@ -62,6 +74,119 @@ check("drone is charging and signalled return completion",
 
 response = drone.assign_monitoring(MonitoringTaskMessage("m1", Pose.from_coordinates(6, 6, 1, 0)))
 check("task rejected while charging", response.status.name == "REJECTED", response.reason)
+
+# ------------------------------------------------------------------
+# Persistent monitoring: hold, hover drain, retarget, release
+# ------------------------------------------------------------------
+
+pad = Pose.from_coordinates(-1, 0, 0.2, 0)
+monitor = Drone(id="drone_5", init_pose=pad, base_location=pad)
+monitor.activate()
+station = Pose.from_coordinates(4, 4, 1.0, 0)
+
+soc_before = monitor.soc
+monitor.run(1.0)
+check("no hover drain while idle", monitor.soc == soc_before)
+
+response = monitor.assign_monitoring(MonitoringTaskMessage("m5", station))
+check("monitoring accepted", response.status.name == "ACCEPTED", response.reason)
+
+steps = 0
+while not monitor.on_station and steps < 40000:
+    monitor.run(0.05)
+    steps += 1
+check("the monitor reaches its station at the station altitude",
+      monitor.on_station and abs(monitor.pose.z - 1.0) < 0.15,
+      (round(monitor.pose.x, 2), round(monitor.pose.y, 2), round(monitor.pose.z, 2)))
+check("no COMPLETED on arrival (monitoring is persistent)",
+      monitor.consume_monitoring_response() is None
+      and monitor.task_status.name == "MONITORING")
+
+soc_before = monitor.soc
+for _ in range(200):
+    monitor.run(0.05)
+check("hover drain on station",
+      abs((soc_before - monitor.soc) - 10 * monitor.config.charge_use_rate_per_second_idling) < 1e-6,
+      f"{soc_before - monitor.soc:.3f}%")
+
+response = monitor.assign_monitoring(MonitoringTaskMessage("other", station))
+check("another monitoring task is rejected while monitoring",
+      response.status.name == "REJECTED")
+
+response = monitor.assign_monitoring(
+    MonitoringTaskMessage("m5", Pose.from_coordinates(6, 4, 1.0, 0)))
+check("the same task ID moves the monitor to a new station",
+      response.status.name == "ACCEPTED" and not monitor.on_station, response.reason)
+steps = 0
+while not monitor.on_station and steps < 40000:
+    monitor.run(0.05)
+    steps += 1
+check("the monitor holds the new station",
+      monitor.on_station and abs(monitor.pose.x - 6) < 0.15, round(monitor.pose.x, 2))
+
+check("a release for another task is ignored", not monitor.release_monitoring("other"))
+check("release accepted", monitor.release_monitoring("m5"))
+response = monitor.consume_monitoring_response()
+check("release reports COMPLETED", response is not None and response.status.name == "COMPLETED",
+      response)
+monitor.run(0.05)
+check("released: returning, no longer holding",
+      monitor.status == RobotStatus.RETURNING and not monitor.on_station)
+
+start_x, left_street = monitor.pose.x, False
+steps = 0
+while monitor.status != RobotStatus.CHARGING and steps < 40000:
+    monitor.run(0.05)
+    steps += 1
+    if monitor.pose.z < 1.2 and abs(monitor.pose.x - start_x) >= 0.9:
+        left_street = True
+check("released: leaves along the street before climbing", left_street)
+check("released: flies home and starts CHARGING",
+      monitor.status == RobotStatus.CHARGING and monitor.return_completed
+      and abs(monitor.pose.x + 1) < 0.15 and abs(monitor.pose.z - 0.2) < 0.15,
+      (round(monitor.pose.x, 2), round(monitor.pose.y, 2), round(monitor.pose.z, 2)))
+
+# ------------------------------------------------------------------
+# Formation sweep: deploying while charging, low battery mid-sweep
+# ------------------------------------------------------------------
+
+sweeper = Drone(id="drone_8", init_pose=Pose.from_coordinates(2, 2, 1, 0),
+                init_soc=60.0, base_location=base)
+sweeper.status = RobotStatus.CHARGING          # stored and still charging
+sweeper.activate()
+check("a charging drone stops charging when deployed",
+      sweeper.status == RobotStatus.IDLE
+      and sweeper.deployment_state == DeploymentState.DEPLOYED)
+
+sweep = FormationSweepTaskMessage("f1", ["drone_8", "drone_9"], [0.0, 8.0, 0.0, 4.0], 1.0)
+response = sweeper.assign_formation_sweep(sweep)
+check("the deployed drone accepts the formation sweep",
+      response.status.name == "ACCEPTED", response.reason)
+
+stranger = Drone(id="drone_42", init_pose=base, base_location=base)
+stranger.activate()
+check("a drone that is not a member rejects the sweep",
+      stranger.assign_formation_sweep(sweep).status.name == "REJECTED")
+
+sweeper.run(0.05)
+first_state = sweeper.consume_formation_state()
+check("an active member publishes its state",
+      first_state is not None and first_state.state == FormationMemberState.ACTIVE)
+check("state messages are rate-limited",
+      sweeper.consume_formation_state() is None)
+
+sweeper.soc = sweeper.required_return_battery - 0.5
+sweeper.run(0.05)
+response = sweeper.consume_exploration_response()
+left = sweeper.consume_formation_state()
+check("low battery mid-sweep reports FAILED",
+      response is not None and response.status.name == "FAILED",
+      response and response.reason)
+check("low battery mid-sweep publishes LEFT for the other members",
+      left is not None and left.state == FormationMemberState.LEFT)
+check("after leaving, no more state messages",
+      sweeper.consume_formation_state() is None and sweeper.formation is None)
+check("the drone flies home", sweeper.status == RobotStatus.RETURNING)
 
 # ------------------------------------------------------------------
 # Charging while stored

@@ -96,16 +96,21 @@ def create_box(name, position, size, color):
 
 
 def clear_generated_objects():
-    """Remove the previously generated map hierarchy."""
+    """Remove the previously generated map: every shape and its parent."""
 
     global generated_objects, map_handle
 
+    # sim.removeObjects only removes the objects it is given, not their
+    # children, so the shapes are listed explicitly.
+    handles = list(generated_objects)
     if map_handle is not None:
+        handles.append(map_handle)
+
+    if handles:
         try:
-            # Removing the parent also removes its children.
-            sim.removeObject(map_handle)
-        except Exception:
-            pass
+            sim.removeObjects(handles)
+        except Exception as error:
+            print(f"[Map] Failed to remove the generated map: {error}")
 
     generated_objects = []
     map_handle = None
@@ -225,13 +230,13 @@ def visualize_buildings(world_map):
             sim.colorcomponent_ambient_diffuse,
             color
         )
-
-        sim.setShapeColor(
-            handle,
-            "",
-            sim.colorcomponent_transparency,
-            [BUILDING_OPACITY]
-        )
+        if BUILDING_OPACITY < 1.0:
+            sim.setShapeColor(
+                handle,
+                "",
+                sim.colorcomponent_transparency,
+                [BUILDING_OPACITY]
+            )
 
 # * ============================================================
 # * OBSTACLE VISUALIZATION

@@ -7,10 +7,10 @@ calls that script makes.
 Scene layout used by the fake:
 - handle 1: the drone model ("drone_7"), 2: its target, 3: its base,
   11-14: proximity sensors front/back/left/right (14 is explicitly handled);
-  15: downward proximity sensor (prox_below);
+  15: downward proximity sensor (prox_below), 16: upward (prox_up);
 - handle 5: a shape of the drone's own body;
 - handles 20-24: scene objects (ground, road, buildings, road obstacle
-  "obstacle_1", named like generate_map.py names it).
+  "obstacle_1", named like generate_map.py names it); 25: another drone.
 - every sensor sits at world position (10, 20, 1) with identity rotation.
 """
 
@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DRONE_SCRIPT = REPO_ROOT / "coppelia" / "drone.py"
 
 SENSORS = {"../prox_front": 11, "../prox_back": 12, "../prox_left": 13, "../prox_right": 14,
-           "../prox_below": 15}
+           "../prox_below": 15, "../prox_up": 16}
 ALIASES = {
     1: "drone_7",
     5: "Quadcopter_body",
@@ -31,6 +31,7 @@ ALIASES = {
     22: "building_3",
     23: "obstacle_1",
     24: "building_9",
+    25: "drone_3",
 }
 NO_HIT = (0, 0.0, [0, 0, 0], -1, [0, 0, 1])
 
@@ -42,19 +43,24 @@ class FakeSim:
         self.t = 0.0
         self.hits = {}             # sensor handle -> proximity sensor result
         self.handled = []          # sensors computed with handleProximitySensor
-        self.handles = {1, 2, 3, 5, 11, 12, 13, 14, 15}
+        self.handles = {1, 2, 3, 5, 11, 12, 13, 14, 15, 16}
         self.parent = {}
         self.signals = {}
 
     # --- objects ---
-    def getObject(self, path):
-        return {"..": 1, "../target": 2, "../base": 3}.get(path) or SENSORS[path]
+    def getObject(self, path, options=None):
+        handle = {"..": 1, "../target": 2, "../base": 3}.get(path) or SENSORS.get(path)
+        if handle is None:
+            if options and options.get("noError"):
+                return -1
+            raise KeyError(path)
+        return handle
 
     def getObjectAlias(self, handle):
         return ALIASES.get(handle, "unknown")
 
     def getObjectsInTree(self, base, object_type, options):
-        return [1, 2, 5, 11, 12, 13, 14, 15]
+        return [1, 2, 5, 11, 12, 13, 14, 15, 16]
 
     def isHandle(self, handle):
         return handle in self.handles

@@ -168,7 +168,10 @@ def remove_drone_models():
     for id, drone_handle in self.drones.items():
         try:
             if sim.isHandle(drone_handle):
-                sim.removeModel(drone_handle)
+                # Delayed: removing it right away destroys the drone's script
+                # interpreter while the scripts are being cleaned up, which
+                # crashed CoppeliaSim on stop (free(): invalid pointer).
+                sim.removeModel(drone_handle, True)
         except Exception as error:
             print(f"[Base] Failed to remove {id}: {error}")
 
@@ -348,46 +351,16 @@ def on_deploy(message: RobotDeploymentMessage):
             )
 
         # --------------------------------------------------
-        # DEPLOYMENT POSE
+        # MOVE TO THE DEPLOYMENT POINT
         # --------------------------------------------------
 
-        position = sim.getObjectPosition(
-            self.deployment_point,
-            -1
-        )
-
-        orientation = sim.getObjectOrientation(
-            self.deployment_point,
-            -1
-        )
-
-        pose = Pose.from_coordinates(
-            x=position[0],
-            y=position[1],
-            z=position[2],
-            yaw=orientation[2]
-        )
-
-        # --------------------------------------------------
-        # POSITION MODEL
-        # --------------------------------------------------
-
-        sim.setObjectPosition(
-            drone_handle,
-            -1,
-            position
-        )
-
-        sim.setObjectOrientation(
-            drone_handle,
-            -1,
-            orientation
-        )
+        pose = move_to_deployment_point(drone_handle)
 
         # --------------------------------------------------
         # SYNCHRONIZE INTERNAL DRONE POSE
         # --------------------------------------------------
 
+        # Also makes the deployment point the drone's home.
         self.pose_publishers[id].publish(pose)
 
         # --------------------------------------------------
@@ -471,6 +444,16 @@ def on_store(message: RobotStorageMessage):
         )
 
         deactivate_drone(drone_handle)
+
+        # --------------------------------------------------
+        # BACK TO THE DEPLOYMENT POINT
+        # --------------------------------------------------
+
+        # A stored drone is always at home, even if it was stored in the
+        # middle of a flight. Only the model is moved here: the drone resets
+        # its own pose to its home when it is deactivated, so no second
+        # message can reach it while it is still flying.
+        move_to_deployment_point(drone_handle)
 
         print(f"[Base] Stored {id}.")
 
@@ -556,6 +539,39 @@ def deactivate_drone(drone_handle: int):
 # * ============================================================
 # * HELPER FUNCTIONS
 # * ============================================================
+
+
+def move_to_deployment_point(drone_handle: int) -> Pose:
+    """Put the drone model at the deployment point and return that pose."""
+
+    position = sim.getObjectPosition(
+        self.deployment_point,
+        -1
+    )
+
+    orientation = sim.getObjectOrientation(
+        self.deployment_point,
+        -1
+    )
+
+    sim.setObjectPosition(
+        drone_handle,
+        -1,
+        position
+    )
+
+    sim.setObjectOrientation(
+        drone_handle,
+        -1,
+        orientation
+    )
+
+    return Pose.from_coordinates(
+        x=position[0],
+        y=position[1],
+        z=position[2],
+        yaw=orientation[2]
+    )
 
 
 def set_drone_detectable(drone_handle: int, enabled: bool):

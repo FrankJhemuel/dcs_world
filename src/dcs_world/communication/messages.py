@@ -66,6 +66,64 @@ class MonitoringResponseMessage:
     status: MonitoringResponseStatus
     reason: str = ""
 
+
+@dataclass
+class MonitoringReleaseMessage:
+    """Release a drone from its monitoring task (on <drone>.monitor.release).
+
+    The drone answers COMPLETED on <drone>.monitor.response, leaves its
+    station and flies home, where Mission Control stores it. Ignored unless
+    the drone is monitoring for task_id.
+    """
+
+    task_id: str
+    id: str
+
+
+# * ============================================================
+# * FORMATION SWEEP MESSAGES
+# * ============================================================
+
+@dataclass
+class FormationSweepTaskMessage:
+    """Ask a drone to sweep an area in formation with the other members.
+
+    Mission Control sends the same message (same task_id and members) to
+    every member. Each drone works out its own rows from the area and its
+    rank among the members (see dcs_world.robot.formation). Answered with an
+    ExplorationResponseMessage on <drone>.explore.response.
+    """
+
+    task_id: str
+    members: list[str]
+    area: list[float]   # x_min, x_max, y_min, y_max
+    altitude: float
+
+
+class FormationMemberState(Enum):
+    ACTIVE = auto()
+    DONE = auto()    # no rows left for this member, flying home
+    LEFT = auto()    # dropped out (low battery, stored, excluded)
+
+
+@dataclass
+class FormationStateMessage:
+    """State a formation member shares with its peers (formation.state.<id>).
+
+    waypoint is the index of the last waypoint reached in the current row
+    (-1 before the first). progress is the distance along the row in metres.
+    active lists the members the sender still counts as active, so a member
+    dropped by one drone is dropped by all.
+    """
+
+    task_id: str
+    id: str
+    strip: int
+    waypoint: int
+    progress: float
+    state: FormationMemberState
+    active: list[str]
+
 # * ============================================================
 # * ROBOT MANAGEMENT MESSAGES
 # * ============================================================
@@ -121,6 +179,9 @@ class RobotStatusMessage:
     status: RobotStatus
     deployment_state: DeploymentState
     task_status: TaskStatus
+    # Where the drone returns to. Mission Control uses it to estimate the
+    # battery a mission needs. Optional so older messages still deserialize.
+    base_location: Pose | None = None
 
     @staticmethod
     def from_robot(robot: "Robot") -> "RobotStatusMessage":  # type: ignore
@@ -135,7 +196,8 @@ class RobotStatusMessage:
             soc=robot.soc,
             status=robot.status,
             deployment_state=robot.deployment_state,
-            task_status=robot.task_status
+            task_status=robot.task_status,
+            base_location=robot.base_location,
         )
 
 

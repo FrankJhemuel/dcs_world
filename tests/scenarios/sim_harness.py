@@ -6,6 +6,9 @@ boxes (buildings, walls) using a sensor model close to the real drone:
 - 4 horizontal rays (front, left, back, right in the body frame), range 1 m,
   returning the hit point and the surface normal, like the proximity sensors;
 - nothing is seen above the roofs (z > 2.0 m);
+- other drones are seen by the side rays only within SIDE_BAND in height
+  (the real side sensors are thin fans); `sense_vertical` models the
+  upward and downward sensors (prox_up, prox_below) seeing other drones;
 - detection at 10 Hz with a 0.5 s memory and 0.1 m merging of repeated
   points, matching `detect_objects` in `coppelia/drone.py`.
 
@@ -28,6 +31,12 @@ FLIGHT_ALTITUDE = 1.0     # m
 DETECTION_PERIOD = 0.1    # s, as in coppelia/drone.py
 OBSTACLE_MEMORY = 0.5     # s, as in coppelia/drone.py
 MERGE_DISTANCE = 0.1      # m, as in coppelia/drone.py
+
+SIDE_BAND = 0.3           # m: side rays see a drone this close in height
+DRONE_HALF_HEIGHT = 0.05  # m: body above/below the drone's centre
+UP_REACH = 0.6            # m, prox_up
+DOWN_REACH = 1.0          # m, prox_below
+VERTICAL_RADIUS = 0.25    # m: how far off-centre prox_up/prox_below see a drone
 
 
 def box(cx, cy, w=1.0, h=1.0):
@@ -83,10 +92,30 @@ def sense(drone, boxes, blockers=()):
 
     # Point obstacles such as another drone hovering in place (no normal).
     for bx, by, bz in blockers:
-        if math.hypot(bx - p.x, by - p.y) < SENSOR_RANGE and abs(bz - p.z) < 0.5:
+        if math.hypot(bx - p.x, by - p.y) < SENSOR_RANGE and abs(bz - p.z) < SIDE_BAND:
             out.append(ObstaclePoint(Vector3(bx, by, bz)))
 
     return out
+
+
+def sense_vertical(drone, blockers):
+    """(above_distance, below_distance) to other drones, like prox_up and
+    prox_below; None when nothing is in reach. Distances are body to body."""
+    p = drone.pose
+    above = below = None
+
+    for bx, by, bz in blockers:
+        if math.hypot(bx - p.x, by - p.y) > VERTICAL_RADIUS:
+            continue
+
+        gap = abs(bz - p.z) - 2 * DRONE_HALF_HEIGHT
+
+        if bz > p.z and gap <= UP_REACH:
+            above = gap if above is None else min(above, gap)
+        elif bz <= p.z and gap <= DOWN_REACH:
+            below = gap if below is None else min(below, gap)
+
+    return above, below
 
 
 def inside_building(pose, boxes):

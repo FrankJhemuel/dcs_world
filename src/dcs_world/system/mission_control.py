@@ -1,12 +1,15 @@
 import math
 import time
+from dataclasses import dataclass, field
 
 from dcs_world.geometry import Position
 from dcs_world.geometry.pose import Pose
 from dcs_world.config.config_loader import ConfigLoader
+from dcs_world.robot.formation import FormationConfig, area_rows, required_soc
 from dcs_world.robot.navigation.navigation_controller import (
     NavigationControllerConfig,
 )
+from dcs_world.robot.robot import RobotConfig
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.robot.utils.robot_status import RobotStatus
 from dcs_world.robot.utils.task_status import TaskStatus
@@ -15,6 +18,28 @@ from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 from dcs_world.system.model.robot_model import RobotModel
+
+
+@dataclass
+class SweepOption:
+    """Drones eligible for a formation sweep with n members.
+
+    required_soc is the charge (%) a member needs, estimated for the worst
+    slot (the highest among the candidates, which differ only by where they
+    start). eligible is sorted by charge, highest first. ineligible maps the
+    candidates with too little charge to (their charge, the charge they need).
+    """
+
+    n: int
+    # None when no candidate is left to estimate for (a monitoring task being
+    # resized while every other drone is busy: only its own drones are listed).
+    required_soc: float | None
+    eligible: list[str] = field(default_factory=list)
+    ineligible: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    @property
+    def feasible(self) -> bool:
+        return len(self.eligible) >= self.n
 
 
 class MissionControl:
@@ -40,10 +65,24 @@ class MissionControl:
         # Altitude for planned waypoints. A fixed altitude, not the drone's
         # current one: a drone still high after hopping over an obstacle
         # would otherwise get every new waypoint at that height.
-        self.cruise_altitude: float = ConfigLoader.load(
+        self.nav_config: NavigationControllerConfig = ConfigLoader.load(
             "nav_controller_config.yaml",
             NavigationControllerConfig,
-        ).cruise_altitude
+        )
+        self.cruise_altitude: float = self.nav_config.cruise_altitude
+
+        # Monitors hover on their station below the sweep layer.
+        self.station_altitude: float = self.nav_config.station_altitude
+
+        # Battery estimate for formation sweeps.
+        self.drone_config: RobotConfig = ConfigLoader.load(
+            "drone_config.yaml",
+            RobotConfig,
+        )
+        self.formation_config: FormationConfig = ConfigLoader.load(
+            "formation_config.yaml",
+            FormationConfig,
+        )
 
         # * ====================================================
         # * ENVIRONMENTAL OBSERVATIONS
@@ -124,33 +163,116 @@ class MissionControl:
     # EXPLORATION
     # ------------------------------------------------------
 
-    def plan_exploration_mission(
+    # The drones plan a formation sweep themselves (dcs_world.robot.
+    # formation). Mission Control only picks drones with enough charge.
+
+    def sweep_candidates(self) -> dict[str, RobotModel]:
+        """Drones that could join a formation sweep, whatever their charge.
+
+        Stored drones that are idle or still charging (a deployed drone stops
+        charging), and deployed drones free for a new task.
+        """
+
+        candidates = {
+            drone_id: drone
+            for drone_id, drone in self.drones.items()
+            if drone.deployment_state == DeploymentState.STORED
+            and drone.status in (RobotStatus.IDLE, RobotStatus.CHARGING)
+        }
+
+        candidates.update(self.get_available_robots_for_task("Drone"))
+
+        return candidates
+
+    def required_sweep_soc(
         self,
-        drone_ids: list[str],
-        exploration_area: tuple[float, float, float, float],
-    ) -> dict[str, list[Pose]]:
+        drone: RobotModel,
+        area: tuple[float, float, float, float],
+        n: int,
+    ) -> float:
+        """Charge (%) the drone needs for a sweep of the area with n members.
 
-        if not drone_ids:
-            raise ValueError("At least one drone must be specified.")
+        From the drone's position through the longest slot route and back to
+        its base, x consumption x energy_margin + battery_reserve.
+        """
 
-        if len(drone_ids) != len(set(drone_ids)):
-            raise ValueError("Drone IDs must be unique.")
+        home = drone.base_location or drone.pose
 
-        for drone_id in drone_ids:
-            if drone_id not in self.drones:
-                raise ValueError(f"Drone '{drone_id}' does not exist.")
+        return required_soc(
+            start_xy=(drone.pose.x, drone.pose.y),
+            home_xy=(home.x, home.y),
+            area=area,
+            n=n,
+            map_config=self.map.config,
+            altitude=self.cruise_altitude,
+            use_rate_per_meter=self.drone_config.charge_use_rate_per_meter,
+            energy_margin=self.formation_config.energy_margin,
+            battery_reserve=self.drone_config.battery_reserve,
+        )
 
-        # Validate exploration area.
-        self.validate_exploration_area(exploration_area)
+    def sweep_options(
+        self,
+        area: tuple[float, float, float, float],
+    ) -> list[SweepOption]:
+        """Eligible and ineligible drones for every possible formation size.
 
-        # Divide the requested exploration area.
-        regions = self.divide_area(drone_ids, exploration_area)
+        A larger formation gives each member fewer rows, so it needs less
+        charge per drone. At most one member per intersection row.
+        """
 
-        # Assign road intersections to each region.
-        assignments = self.assign_intersections_to_regions(regions)
+        self.validate_exploration_area(area)
 
-        # Convert intersections into Pose waypoints.
-        return self.generate_exploration_waypoints(assignments)
+        candidates = self.sweep_candidates()
+        max_n = min(len(candidates), len(area_rows(area, self.map.config)))
+
+        options = []
+
+        for n in range(1, max_n + 1):
+            requirements = {
+                drone_id: self.required_sweep_soc(drone, area, n)
+                for drone_id, drone in candidates.items()
+            }
+
+            option = SweepOption(n=n, required_soc=max(requirements.values()))
+
+            for drone_id, drone in sorted(
+                candidates.items(), key=lambda item: -item[1].soc
+            ):
+                if drone.soc >= requirements[drone_id]:
+                    option.eligible.append(drone_id)
+                else:
+                    option.ineligible[drone_id] = (
+                        drone.soc,
+                        requirements[drone_id],
+                    )
+
+            options.append(option)
+
+        return options
+
+    def select_sweep_drones(
+        self,
+        area: tuple[float, float, float, float],
+        n: int,
+    ) -> list[str]:
+        """The n eligible drones with the most charge."""
+
+        options = {option.n: option for option in self.sweep_options(area)}
+        option = options.get(n)
+
+        if option is None:
+            raise ValueError(
+                f"A formation of {n} is not possible "
+                f"(at most {max(options, default=0)})."
+            )
+
+        if not option.feasible:
+            raise ValueError(
+                f"Only {len(option.eligible)} drones have enough charge for "
+                f"a formation of {n} ({option.required_soc:.1f}% needed)."
+            )
+
+        return option.eligible[:n]
 
     def validate_exploration_area(
         self,
@@ -251,31 +373,6 @@ class MissionControl:
 
         return assignments
 
-    def generate_exploration_waypoints(
-        self,
-        assignments: dict[str, list[Position]],
-    ) -> dict[str, list[Pose]]:
-
-        waypoints = {}
-
-        for drone_id, intersections in assignments.items():
-            drone = self.get_drone(drone_id)
-
-            altitude = self.cruise_altitude
-            yaw = drone.pose.yaw
-
-            waypoints[drone_id] = [
-                Pose.from_coordinates(
-                    x=intersection.x,
-                    y=intersection.y,
-                    z=altitude,
-                    yaw=yaw,
-                )
-                for intersection in intersections
-            ]
-
-        return waypoints
-
     # ------------------------------------------------------
     # POI HANDLING
     # ------------------------------------------------------
@@ -312,27 +409,28 @@ class MissionControl:
     # MONITORING
     # ------------------------------------------------------
 
-    def plan_monitoring_mission(
+    def monitoring_points(
         self,
-        drone_ids: list[str],
-        area_of_interest: tuple[float, float, float, float]
-    ) -> dict[str, Pose]:
+        area_of_interest: tuple[float, float, float, float],
+        n: int,
+    ) -> list[Pose]:
+        """The n monitoring stations of an area, at the station altitude.
 
-        if not drone_ids:
-            raise ValueError("At least one drone must be specified.")
+        The area is split into n regions (a grid close to square), and each
+        region's station is its road intersection nearest to the region's
+        centre. Fewer points come back if some region has no intersection.
+        """
 
-        if len(drone_ids) != len(set(drone_ids)):
-            raise ValueError("Drone IDs must be unique.")
-
-        for drone_id in drone_ids:
-            if drone_id not in self.drones:
-                raise ValueError(f"Drone '{drone_id}' does not exist.")
+        if n < 1:
+            raise ValueError("At least one monitoring point is needed.")
 
         self.validate_monitoring_area(area_of_interest)
 
-        regions = self.divide_area(drone_ids, area_of_interest)
+        regions = self.divide_area([str(k) for k in range(n)], area_of_interest)
 
-        return self.generate_monitoring_waypoints(regions)
+        waypoints = self.generate_monitoring_waypoints(regions)
+
+        return [waypoints[str(k)] for k in range(n) if str(k) in waypoints]
 
     def validate_monitoring_area(
         self,
@@ -359,7 +457,7 @@ class MissionControl:
         self,
         regions: dict[str, tuple[float, float, float, float]]
     ) -> dict[str, Pose]:
-        """Generate one monitoring waypoint per drone."""
+        """One monitoring station per region, keyed like the regions."""
 
         assignments = self.assign_intersections_to_regions(regions)
 
@@ -384,7 +482,7 @@ class MissionControl:
             )
 
             waypoints[drone_id] = Pose(
-                position=(selected.x, selected.y, self.cruise_altitude),
+                position=(selected.x, selected.y, self.station_altitude),
                 orientation=(0.0, 0.0, 0.0)
             )
 

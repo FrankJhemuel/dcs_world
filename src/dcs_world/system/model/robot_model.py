@@ -45,6 +45,7 @@ class RobotModel:
     status: RobotStatus
     task_status: TaskStatus
     deployment_state: DeploymentState
+    base_location: Pose | None = None
     
     @classmethod
     def from_status_message(cls, message: 'RobotStatusMessage') -> 'RobotModel': #type: ignore

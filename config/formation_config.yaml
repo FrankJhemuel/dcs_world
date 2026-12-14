@@ -1,0 +1,30 @@
+# Formation sweep (menu option 5). See src/dcs_world/robot/formation/.
+
+# A peer not heard from for this long (s) is dropped from the formation.
+peer_timeout: 5.0
+
+# A member never heard from at all is dropped this long (s) after the task
+# was accepted. Must cover the staggered deployment of all members (5 s per
+# drone, plus deployment time).
+assembly_timeout: 180.0
+
+# Period (s) of the state messages on formation.state.<drone>.
+state_period: 0.2
+
+# Speed matching while sweeping a row: a member ahead of the slowest peer
+# flies at 1 - speed_gain * lead / spacing of its speed, at least
+# min_speed_scale.
+speed_gain: 1.0
+min_speed_scale: 0.4
+
+# Deployment: members are deployed farthest start first, and the next one
+# only once every member already deployed is at least pad_clearance (m,
+# horizontal) from the deployment point, so none is spawned into another.
+# After pad_clear_timeout (s) the next one is deployed anyway.
+pad_clearance: 0.6
+pad_clear_timeout: 30.0
+
+# Battery estimate in Mission Control: route length x consumption per metre
+# x energy_margin + battery_reserve. The margin covers going around obstacles
+# and hops.
+energy_margin: 1.3

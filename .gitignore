@@ -9,10 +9,16 @@ wheels/
 # Virtual environments
 .venv
 
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+
 # User specific
 .vscode/
 .env
-.coverage
-\*_*
-
 CLAUDE.md
+
+# Scene/model backups
+*.bak*
+*.saved-*

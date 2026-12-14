@@ -1,4 +1,6 @@
 import json
+import types
+import typing
 
 from dataclasses import fields, is_dataclass
 from enum import Enum
@@ -57,6 +59,15 @@ def _construct_value(value, expected_type):
 
     origin = get_origin(expected_type)
     args = get_args(expected_type)
+
+    # Handle optional values, e.g. Pose | None: use the non-None type.
+    if origin in (typing.Union, types.UnionType):
+        candidates = [arg for arg in args if arg is not type(None)]
+
+        if len(candidates) == 1:
+            return _construct_value(value, candidates[0])
+
+        return value
 
     # Handle lists, e.g. list[Pose].
     if origin is list:

@@ -11,6 +11,9 @@ from dcs_world.communication.messages import (
     RobotActivationMessage,
     RobotDeactivationMessage,
     ExplorationTaskMessage,
+    FormationStateMessage,
+    FormationSweepTaskMessage,
+    MonitoringReleaseMessage,
     MonitoringTaskMessage
 )
 import re
@@ -69,6 +72,13 @@ RETURN_COMPLETED_TOPIC_EXT = "return.completed"
 # Monitoring
 MONITORING_REQUEST_TOPIC_EXT = "monitor.request"
 MONITORING_RESPONSE_TOPIC_EXT = "monitor.response"
+MONITORING_RELEASE_TOPIC_EXT = "monitor.release"
+
+# Formation sweep. Requests come from mission control; state messages are
+# exchanged between the members directly. The state topics start with
+# "formation." so drones don't receive each other's drone_* traffic.
+FORMATION_REQUEST_TOPIC_EXT = "formation.request"
+FORMATION_STATE_TOPIC_PREFIX = "formation.state."
 
 # * ============================================================
 # * CALLBACKS
@@ -114,7 +124,9 @@ def on_activate(msg: RobotActivationMessage):
     """Activate the drone."""
 
     self.active = True
-    self.drone.deployment_state = DeploymentState.DEPLOYED
+
+    # Deployed; a drone still charging stops charging and is ready for tasks.
+    self.drone.activate()
 
     print(f"[Drone] {self.drone.id} activated.")
 
@@ -131,6 +143,18 @@ def on_deactivate(msg: RobotDeactivationMessage):
     self.drone.stop_for_storage()
     publish_pending_exploration_response()
     publish_pending_monitoring_response()
+    publish_formation_state()
+
+    # The base puts the stored model back at the deployment point (the
+    # drone's home); match it here. A return that was about to be reported
+    # is dropped: mission control is already storing the drone.
+    self.drone.reset_pose(self.drone.base_location)
+    self.drone.return_completed = False
+
+    set_target_pose(
+        self.drone.pose,
+        self.target_handle,
+    )
 
     print(f"[Drone] {self.drone.id} deactivated.")
 
@@ -154,6 +178,30 @@ def on_exploration_request(msg: ExplorationTaskMessage):
     )
 
 # ----------------------------------------------------------
+# FORMATION SWEEP CALLBACKS
+# ----------------------------------------------------------
+
+
+def on_formation_request(msg: FormationSweepTaskMessage):
+    """Process a formation sweep request."""
+
+    response = self.drone.assign_formation_sweep(msg)
+
+    self.exploration_response_pub.publish(response)
+
+    print(
+        f"[Drone] Formation sweep {msg.task_id}: "
+        f"{response.status.name}"
+    )
+
+
+def on_formation_state(msg: FormationStateMessage):
+    """Pass a peer's formation state to the drone (own messages ignored)."""
+
+    if msg.id != self.drone.id:
+        self.drone.on_formation_state(msg)
+
+# ----------------------------------------------------------
 # MONITORING CALLBACKS
 # ----------------------------------------------------------
 
@@ -169,6 +217,13 @@ def on_monitoring_request(msg: MonitoringTaskMessage):
         f"[Drone] Monitoring task {msg.task_id}: "
         f"{response.status.name}"
     )
+
+
+def on_monitoring_release(msg: MonitoringReleaseMessage):
+    """Leave the station and fly home; the COMPLETED response goes out now."""
+
+    if self.drone.release_monitoring(msg.task_id):
+        publish_pending_monitoring_response()
 
 # * ============================================================
 # * COMMUNICATION
@@ -223,6 +278,27 @@ def initialize_pubsub():
         callback=on_monitoring_request,
     )
 
+    # Monitoring releases
+    self.monitoring_release_sub = Subscriber(
+        topic=f"{self.drone.id}.{MONITORING_RELEASE_TOPIC_EXT}",
+        message_type=MonitoringReleaseMessage,
+        callback=on_monitoring_release,
+    )
+
+    # Formation sweep requests
+    self.formation_request_sub = Subscriber(
+        topic=f"{self.drone.id}.{FORMATION_REQUEST_TOPIC_EXT}",
+        message_type=FormationSweepTaskMessage,
+        callback=on_formation_request,
+    )
+
+    # Formation state of the other members
+    self.formation_state_sub = Subscriber(
+        topic=f"{FORMATION_STATE_TOPIC_PREFIX}*",
+        message_type=FormationStateMessage,
+        callback=on_formation_state,
+    )
+
     # ------------------------------------------------------
     # PUBLISHERS
     # ------------------------------------------------------
@@ -260,6 +336,11 @@ def initialize_pubsub():
         topic=f"{self.drone.id}.{MONITORING_RESPONSE_TOPIC_EXT}",
     )
 
+    # Formation state, for the other members
+    self.formation_state_pub = Publisher(
+        topic=f"{FORMATION_STATE_TOPIC_PREFIX}{self.drone.id}",
+    )
+
     # ------------------------------------------------------
     # REGISTER ENDPOINTS
     # ------------------------------------------------------
@@ -270,6 +351,9 @@ def initialize_pubsub():
         self.deactivate_sub,
         self.exploration_request_sub,
         self.monitoring_request_sub,
+        self.monitoring_release_sub,
+        self.formation_request_sub,
+        self.formation_state_sub,
     ]
 
     self.publishers = [
@@ -279,6 +363,7 @@ def initialize_pubsub():
         self.obstacle_detection_pub,
         self.return_pub,
         self.monitoring_response_pub,
+        self.formation_state_pub,
     ]
 
 
@@ -315,6 +400,13 @@ def publish_pending_monitoring_response():
             f"[Drone] Monitoring task {response.task_id}: "
             f"{response.status.name}"
         )
+
+
+def publish_formation_state():
+    """Publish the formation state when due (rate set by the drone)."""
+
+    while (message := self.drone.consume_formation_state()) is not None:
+        self.formation_state_pub.publish(message)
 
 
 def publish_status():
@@ -492,6 +584,9 @@ def detect_objects():
     # Whatever is directly below (used when descending after a hop).
     self.drone.below_distance = read_below()
 
+    # Whatever is directly above (the drone never climbs into it).
+    self.drone.above_distance = read_above()
+
 
 def read_below():
     """Distance to whatever is directly below the drone, or None.
@@ -521,7 +616,29 @@ def read_below():
         self.detected_buildings.add(object_name)
 
     return distance
-            
+
+
+def read_above():
+    """Distance to whatever is directly above the drone, or None.
+
+    Same filtering as read_below. Nothing is recorded: above the drone there
+    is only another drone (or, under a roof edge, a building). None while the
+    model has no prox_up sensor.
+    """
+
+    if self.prox_up == -1:
+        return None
+
+    result, distance, _, object_handle, _ = read_sensor(self.prox_up)
+
+    if result <= 0 or object_handle in self.own_handles:
+        return None
+
+    if sim.getObjectAlias(object_handle).startswith(IGNORED_OBJECT_PREFIXES):
+        return None
+
+    return distance
+
 # * ============================================================
 # * INITIALIZATION
 # * ============================================================
@@ -563,6 +680,8 @@ def sysCall_init():
     self.prox_left = sim.getObject("../prox_left")
     self.prox_right = sim.getObject("../prox_right")
     self.prox_below = sim.getObject("../prox_below")
+    # Upward sensor; -1 while the model does not have it yet.
+    self.prox_up = sim.getObject("../prox_up", {"noError": True})
 
     self.proximity_sensors = {
         "front": self.prox_front,
@@ -582,8 +701,9 @@ def sysCall_init():
     # all others are computed automatically and only need to be read.
     self.explicit_sensors = {
         handle
-        for handle in (*self.proximity_sensors.values(), self.prox_below)
-        if sim.getExplicitHandling(handle) & 1
+        for handle in (*self.proximity_sensors.values(), self.prox_below,
+                       self.prox_up)
+        if handle != -1 and sim.getExplicitHandling(handle) & 1
     }
 
     # Detach target while preserving world pose
@@ -698,6 +818,9 @@ def sysCall_actuation():
     # Publish task lifecycle events
     publish_pending_exploration_response()
     publish_pending_monitoring_response()
+
+    # Share the formation state with the other members
+    publish_formation_state()
 
     # ------------------------------------------------------
     # UPDATE TARGET VISUALIZATION

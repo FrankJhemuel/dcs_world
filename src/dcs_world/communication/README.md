@@ -30,6 +30,8 @@ communication/
 
 Messages are defined as Python dataclasses in `messages.py`.
 
+Fields may be nested dataclasses, enums, lists, dicts or optional values (`Pose | None`). A field missing from a received message takes its default, so a field with a default can be added without breaking older senders.
+
 For example, a stamped velocity command:
 
 ```python

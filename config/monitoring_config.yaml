@@ -1,0 +1,25 @@
+# Persistent monitoring (menu options 7, 9 and 10).
+# See src/dcs_world/system/monitoring.py and Drone._execute_monitoring.
+
+# A drone is only sent to a station if its charge covers the round trip
+# (with the climbs above the roofs), x energy_margin, + battery_reserve, plus
+# at least this much hovering (s) at charge_use_rate_per_second_idling.
+min_monitor_time: 120.0
+
+# Relief: Mission Control sends a replacement once the occupant's hover time
+# left (charge above what it needs to get home) is at most
+# relief_factor x the replacement's flight time + relief_margin (s).
+relief_factor: 1.5
+relief_margin: 30.0
+
+# Added (s) to a replacement's flight time for deployment and the pad wait.
+deploy_overhead: 15.0
+
+# A drone leaving its station first moves this far (m) along the street at
+# station altitude, so it is no longer under its replacement, then climbs.
+# Also the length of a sidestep when a climb is blocked too long.
+leave_offset: 1.0
+
+# A monitor waiting above its station for something below to leave moves
+# aside after this long (s) above the roofs, then comes back.
+station_wait_timeout: 30.0

@@ -7,6 +7,9 @@ from dcs_world.communication.messages import (
     ExplorationTaskMessage,
     ExplorationResponseMessage,
     ExplorationResponseStatus,
+    FormationMemberState,
+    FormationStateMessage,
+    FormationSweepTaskMessage,
     MonitoringTaskMessage,
     MonitoringResponseMessage,
     MonitoringResponseStatus,
@@ -18,6 +21,8 @@ from dcs_world.robot.utils.deployment_state import DeploymentState
 from .robot import Robot, RobotConfig
 from .utils.task_status import TaskStatus
 from .navigation.navigation_controller import NavigationController
+from .formation import FINISHED, HOLD, FormationSweep
+from .monitoring_config import MonitoringConfig
 from dcs_world.world.map import MapConfig
 
 
@@ -73,6 +78,10 @@ class Drone(Robot):
         # cycle. Used to avoid descending onto something after a hop.
         self.below_distance: float | None = None
 
+        # The same for whatever is directly above the drone (prox_up). The
+        # drone never climbs while something is above it.
+        self.above_distance: float | None = None
+
         # Local-minimum escape state (see _navigate_to)
         self._reset_navigation()
 
@@ -85,6 +94,29 @@ class Drone(Robot):
         self._monitoring_target: Pose | None = None
         self._pending_monitoring_responses: deque[MonitoringResponseMessage] = deque(
         )
+        self.monitoring_config: MonitoringConfig = ConfigLoader.load(
+            "monitoring_config.yaml",
+            MonitoringConfig,
+        )
+
+        # Holding the station (at it, after the descent). The drone stays
+        # there until Mission Control releases it or its battery runs low.
+        self.on_station: bool = False
+
+        # Holding for the monitoring task this cycle (on station, or waiting
+        # above it): the drone hovers and uses charge_use_rate_per_second_idling.
+        self._holding: bool = False
+
+        # Planned route above the roofs (see _fly_over), used by monitors to
+        # reach and leave their station.
+        self._reset_route()
+
+        # Formation sweep (see dcs_world.robot.formation). The clock adds up
+        # the control steps and times the peers' state messages.
+        self._formation: FormationSweep | None = None
+        self._formation_time: float = 0.0
+        self._formation_last_state: float = float("-inf")
+        self._formation_outbox: deque[FormationStateMessage] = deque()
 
         # Flag to indicate if the drone has completed its return to base
         self.return_completed: bool = False
@@ -278,6 +310,153 @@ class Drone(Robot):
         )
 
     # * ========================================================
+    # * FORMATION SWEEP
+    # * ========================================================
+
+    @property
+    def formation(self) -> FormationSweep | None:
+        return self._formation
+
+    def assign_formation_sweep(
+        self,
+        request: FormationSweepTaskMessage,
+    ) -> ExplorationResponseMessage:
+        """Validate and accept or reject a formation sweep.
+
+        A sweep is an exploration task, so it is answered with an
+        ExplorationResponseMessage and runs with task status EXPLORING.
+        """
+
+        def reject(reason: str) -> ExplorationResponseMessage:
+            return ExplorationResponseMessage(
+                task_id=request.task_id,
+                id=self.id,
+                status=ExplorationResponseStatus.REJECTED,
+                reason=reason,
+            )
+
+        reason = self._task_rejection_reason()
+
+        if reason is not None:
+            return reject(reason)
+
+        if self.task_status not in (
+            TaskStatus.IDLE,
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+        ):
+            return reject(f"Drone is currently {self.task_status.name}.")
+
+        try:
+            formation = FormationSweep(
+                task_id=request.task_id,
+                own_id=self.id,
+                members=request.members,
+                area=tuple(request.area),
+                altitude=request.altitude,
+                now=self._formation_time,
+                map_config=self._map_config,
+            )
+
+        except ValueError as error:
+            return reject(str(error))
+
+        self._formation = formation
+        self._formation_outbox.clear()
+        self._formation_last_state = float("-inf")
+
+        self._current_task_id = request.task_id
+        self._targets.clear()
+        self._current_target = None
+
+        self.task_status = TaskStatus.EXPLORING
+        self.status = RobotStatus.EXECUTING
+
+        return ExplorationResponseMessage(
+            task_id=request.task_id,
+            id=self.id,
+            status=ExplorationResponseStatus.ACCEPTED,
+            reason=(
+                f"Formation sweep accepted ({len(formation.members)} members, "
+                f"{len(formation.rows)} rows)."
+            ),
+        )
+
+    def on_formation_state(self, msg: FormationStateMessage) -> None:
+        """Take in a state message published by another member."""
+
+        if self._formation is not None:
+            self._formation.on_peer_state(msg, self._formation_time)
+
+    def consume_formation_state(self) -> FormationStateMessage | None:
+        """Return the next state message to publish, or None.
+
+        The final LEFT or DONE message comes first, once. While in a sweep the
+        state is due every state_period.
+        """
+
+        if self._formation_outbox:
+            return self._formation_outbox.popleft()
+
+        if self._formation is None:
+            return None
+
+        if (
+            self._formation_time - self._formation_last_state
+            < self._formation.config.state_period
+        ):
+            return None
+
+        self._formation_last_state = self._formation_time
+
+        return self._formation.state_message(self.pose)
+
+    def _end_formation(self) -> None:
+        """Leave the sweep (if still active) and queue the final state."""
+
+        if self._formation is None:
+            return
+
+        self._formation.leave()
+        self._formation_outbox.append(self._formation.state_message(self.pose))
+        self._formation = None
+
+    def _execute_formation(
+        self,
+        dt: float,
+        obstacle_poses: list[Pose] | None = None,
+    ) -> None:
+        """Execute one control cycle of a formation sweep."""
+
+        formation = self._formation
+        action = formation.step(self._formation_time)
+
+        if action is FINISHED:
+            left = formation.state == FormationMemberState.LEFT
+            self._end_formation()
+
+            if left:
+                print(f"[Drone] {self.id} dropped from the formation.")
+                self._fail_exploration_task("Dropped from the formation.")
+                self.status = RobotStatus.RETURNING
+            else:
+                self._complete_exploration_task()
+
+            return
+
+        if action is HOLD:
+            self._hold_altitude(formation.altitude, dt)
+            return
+
+        if self._navigate_to(
+            action,
+            dt,
+            obstacle_poses,
+            speed_scale=formation.speed_scale(self.pose),
+        ):
+            formation.mark_reached()
+
+    # * ========================================================
     # * EXPLORATION TARGET MANAGEMENT
     # * ========================================================
 
@@ -310,7 +489,19 @@ class Drone(Robot):
         self,
         request: MonitoringTaskMessage,
     ) -> MonitoringResponseMessage:
-        """Validate and accept or reject a monitoring task."""
+        """Validate and accept or reject a monitoring task.
+
+        A request with the drone's current monitoring task ID moves it to a
+        new station (Mission Control does this when it resizes a task): it
+        leaves its station and flies to the new one above the roofs.
+        """
+
+        if (
+            self.task_status == TaskStatus.MONITORING
+            and request.task_id == self._current_task_id
+            and request.target is not None
+        ):
+            return self._retarget_monitoring(request)
 
         reason = self._task_rejection_reason()
 
@@ -345,6 +536,8 @@ class Drone(Robot):
         # Store the task.
         self._current_task_id = request.task_id
         self._monitoring_target = request.target.copy()
+        self.on_station = False
+        self._reset_route()
 
         # Update task status.
         self.task_status = TaskStatus.MONITORING
@@ -356,20 +549,77 @@ class Drone(Robot):
             status=MonitoringResponseStatus.ACCEPTED,
             reason="Monitoring task accepted.",
         )
-    
-    def _complete_monitoring_task(self) -> None:
-        """Complete the monitoring task and queue a response."""
+
+    def _retarget_monitoring(
+        self,
+        request: MonitoringTaskMessage,
+    ) -> MonitoringResponseMessage:
+        """Move to another station of the same monitoring task."""
+
+        target = request.target.copy()
+        current = self._monitoring_target
+
+        same = current is not None and math.hypot(
+            target.x - current.x, target.y - current.y
+        ) <= self.navigation_controller.config.position_tolerance
+
+        if not same:
+            self._monitoring_target = target
+            # From the station: leave it, then fly over the roofs. On the
+            # way: carry on from where the drone is.
+            self._start_route(target, strict_below=True)
+            self.on_station = False
+
+        return MonitoringResponseMessage(
+            task_id=request.task_id,
+            id=self.id,
+            status=MonitoringResponseStatus.ACCEPTED,
+            reason=(
+                "Already at that station." if same
+                else "Monitoring station changed."
+            ),
+        )
+
+    def release_monitoring(self, task_id: str) -> bool:
+        """Stop monitoring and fly home (Mission Control's release).
+
+        Sends COMPLETED. The drone leaves its station by the street, climbs,
+        crosses above the roofs and lands at its base, where it is stored
+        like any returning drone. Returns False (and does nothing) if the
+        drone is not monitoring for that task.
+        """
+
+        if (
+            self.task_status != TaskStatus.MONITORING
+            or self._current_task_id != task_id
+        ):
+            return False
+
+        self._complete_monitoring_task("Released.")
+        return True
+
+    def _complete_monitoring_task(self, reason: str) -> None:
+        """Complete the monitoring task, queue a response and fly home."""
 
         self._queue_monitoring_response(
             status=MonitoringResponseStatus.COMPLETED,
-            reason="Monitoring waypoint reached.",
+            reason=reason,
         )
 
-        self._monitoring_target = None
-        self._current_task_id = None
+        self._leave_station_for_base()
 
+        self._current_task_id = None
         self.task_status = TaskStatus.COMPLETED
-        self.status = RobotStatus.IDLE
+        self.status = RobotStatus.RETURNING
+
+        print(f"[Drone] {self.id} monitoring released, returning to base.")
+
+    def _leave_station_for_base(self) -> None:
+        """Route home over the roofs, leaving the station first if on it."""
+
+        self._start_route(self.base_location, strict_below=False)
+        self._monitoring_target = None
+        self.on_station = False
         
     # * ========================================================
     # * TASK COMPLETION AND CANCELLATION
@@ -427,7 +677,9 @@ class Drone(Robot):
                 reason=reason,
             )
 
-            self._monitoring_target = None
+            # A monitor leaving early (low battery) goes home over the
+            # roofs like a released one.
+            self._leave_station_for_base()
 
         elif self.task_status == TaskStatus.EXPLORING:
 
@@ -438,6 +690,7 @@ class Drone(Robot):
 
             self._targets.clear()
             self._current_target = None
+            self._end_formation()
 
         self._current_task_id = None
         self.task_status = TaskStatus.IDLE
@@ -454,6 +707,9 @@ class Drone(Robot):
         """Execute one control cycle."""
 
         last_pose = self.pose.copy()
+
+        self._formation_time += dt
+        self._holding = False
 
         # Check whether the drone needs to return.
         if (
@@ -498,6 +754,14 @@ class Drone(Robot):
         ):
             delta_pose = self.pose - last_pose
             self.deplete_battery(delta_pose.position.magnitude)
+
+        # Hovering for a monitoring task (on station, or waiting above it)
+        # uses charge over time. Flying is charged by distance above.
+        if self._holding:
+            self.soc = max(
+                0.0,
+                self.soc - self.config.charge_use_rate_per_second_idling * dt,
+            )
 
     # * ========================================================
     # * NAVIGATION WITH LOCAL-MINIMUM ESCAPE (HOP OVER)
@@ -552,7 +816,23 @@ class Drone(Robot):
         # while descending) on the way to the current target.
         self._blocked_hops: set[tuple[float, float]] = set()
 
+        # How long the hop's climb has been paused by something above.
+        self._climb_wait: float = 0.0
+
         self.navigation_controller.reset()
+
+    def activate(self) -> None:
+        """Called when the base deploys the drone.
+
+        A stored drone may still be charging. Once deployed it stops charging
+        and is ready for a task: Mission Control only picks it if its charge
+        is enough for the mission.
+        """
+
+        self.deployment_state = DeploymentState.DEPLOYED
+
+        if self.status == RobotStatus.CHARGING:
+            self.status = RobotStatus.IDLE
 
     def _stop(self) -> None:
         """Zero the commanded velocity."""
@@ -561,6 +841,23 @@ class Drone(Robot):
             linear=(0.0, 0.0, 0.0),
             angular=(0.0, 0.0, 0.0),
         )
+
+    def _hold_altitude(self, altitude: float, dt: float) -> None:
+        """Hold the horizontal position while settling onto an altitude.
+
+        A waypoint counts as reached within altitude_tolerance, so a drone
+        that arrives while still climbing (the one deployed last, with the
+        shortest leg) would otherwise wait up to that much below the others.
+        The vertical guards apply as in normal navigation.
+        """
+
+        config = self.navigation_controller.config
+        vz = config.kp_position * (altitude - self.pose.z)
+        vz = max(-config.max_vertical_speed, min(config.max_vertical_speed, vz))
+
+        velocity = Twist(linear=(0.0, 0.0, vz), angular=(0.0, 0.0, 0.0))
+        self._guard_vertical(velocity, altitude)
+        self.move(velocity, dt)
 
     def _restart_stuck_detection(self) -> None:
         """Start a fresh movement/progress window from the current position."""
@@ -643,6 +940,46 @@ class Drone(Robot):
             return "no progress going around"
 
         return None
+
+    # Something below counts as reaching above the target altitude if its top
+    # is more than this above it. The downward sensor sits at the bottom of
+    # the drone, so the base pad under a landing drone never counts, while a
+    # drone hovering at the target does.
+    BELOW_TARGET_MARGIN = 0.02  # m
+
+    def _guard_vertical(
+        self,
+        velocity: Twist,
+        target_z: float | None = None,
+    ) -> bool:
+        """Apply the vertical guards to a commanded velocity, in place.
+
+        Up guard (always): no climbing while something is above the drone
+        (prox_up). Down guard (with target_z, normal navigation): no
+        descending while something closer than below_clearance below the
+        drone reaches above target_z. Horizontal movement is untouched, so the
+        drone slides out from under or over the other one and then carries
+        on. Returns True if a climb was held back.
+        """
+
+        climb_held = False
+
+        if self.above_distance is not None and velocity.linear.z > 0.0:
+            velocity.linear.z = 0.0
+            climb_held = True
+
+        if (
+            target_z is not None
+            and velocity.linear.z < 0.0
+            and self.below_distance is not None
+            and self.below_distance < min(
+                self.navigation_controller.config.below_clearance,
+                self.pose.z - target_z - self.BELOW_TARGET_MARGIN,
+            )
+        ):
+            velocity.linear.z = 0.0
+
+        return climb_held
 
     def _blocked_below(self, target: Pose) -> bool:
         """Whether something is below the drone while it still has to descend."""
@@ -728,8 +1065,13 @@ class Drone(Robot):
         target: Pose,
         dt: float,
         obstacle_poses: list[Pose] | None = None,
+        speed_scale: float = 1.0,
     ) -> bool:
         """Move one control step toward a target. Return True when reached.
+
+        speed_scale (at most 1) slows the horizontal speed during normal
+        navigation; a formation sweep uses it to keep members level. Hops are
+        never slowed.
 
         Normally the drone follows the potential field: attraction to the
         target, repulsion from obstacles, and a sideways push that takes it
@@ -781,15 +1123,19 @@ class Drone(Robot):
 
         if self._escape_phase is None:
 
-            self.move(
-                self.navigation_controller.compute_velocity(
-                    current_pose=pose,
-                    target_pose=target,
-                    obstacle_poses=obstacle_poses,
-                    dt=dt,
-                ),
-                dt,
+            velocity = self.navigation_controller.compute_velocity(
+                current_pose=pose,
+                target_pose=target,
+                obstacle_poses=obstacle_poses,
+                dt=dt,
             )
+
+            if speed_scale < 1.0:
+                velocity.linear.x *= speed_scale
+                velocity.linear.y *= speed_scale
+
+            self._guard_vertical(velocity, target.z)
+            self.move(velocity, dt)
 
             if self.navigation_controller.is_goal_reached(self.pose, target):
                 self._reset_navigation()
@@ -836,15 +1182,35 @@ class Drone(Robot):
                 yaw=target.yaw,
             )
 
-            self.move(
-                self.navigation_controller.compute_velocity(
-                    current_pose=pose,
-                    target_pose=climb_target,
-                    obstacle_poses=obstacle_poses,
-                    dt=dt,
-                ),
-                dt,
+            velocity = self.navigation_controller.compute_velocity(
+                current_pose=pose,
+                target_pose=climb_target,
+                obstacle_poses=obstacle_poses,
+                dt=dt,
             )
+
+            # Something above (e.g. a monitor waiting above its station):
+            # pause the climb. If it does not clear, give up the hop and go
+            # back to normal navigation; the drone hops again later if it is
+            # still stuck. This breaks a wait on each other.
+            if self._guard_vertical(velocity):
+                self._climb_wait += dt
+            else:
+                self._climb_wait = 0.0
+
+            self.move(velocity, dt)
+
+            if self._climb_wait >= config.climb_wait_timeout:
+                print(
+                    f"[Drone] {self.id} climb blocked from above for "
+                    f"{self._climb_wait:.0f} s; hop cancelled."
+                )
+                self._escape_phase = None
+                self._hop_xy = None
+                self._climb_wait = 0.0
+                self.navigation_controller.reset()
+                self._restart_stuck_detection()
+                return False
 
             if (
                 abs(self.pose.z - config.escape_altitude)
@@ -870,18 +1236,17 @@ class Drone(Robot):
                 yaw=target.yaw,
             )
 
-            self.move(
-                self.navigation_controller.compute_velocity(
-                    current_pose=pose,
-                    target_pose=transit_target,
-                    obstacle_poses=obstacle_poses,
-                    ignore_obstacles_below=(
-                        config.escape_altitude - self.ESCAPE_IGNORE_MARGIN
-                    ),
-                    dt=dt,
+            velocity = self.navigation_controller.compute_velocity(
+                current_pose=pose,
+                target_pose=transit_target,
+                obstacle_poses=obstacle_poses,
+                ignore_obstacles_below=(
+                    config.escape_altitude - self.ESCAPE_IGNORE_MARGIN
                 ),
-                dt,
+                dt=dt,
             )
+            self._guard_vertical(velocity)
+            self.move(velocity, dt)
 
             if (
                 math.hypot(hop_x - self.pose.x, hop_y - self.pose.y)
@@ -930,15 +1295,14 @@ class Drone(Robot):
                 yaw=self.pose.yaw,
             )
 
-            self.move(
-                self.navigation_controller.compute_velocity(
-                    current_pose=pose,
-                    target_pose=hop_target,
-                    obstacle_poses=obstacle_poses,
-                    dt=dt,
-                ),
-                dt,
+            velocity = self.navigation_controller.compute_velocity(
+                current_pose=pose,
+                target_pose=hop_target,
+                obstacle_poses=obstacle_poses,
+                dt=dt,
             )
+            self._guard_vertical(velocity)
+            self.move(velocity, dt)
 
             descended = (
                 abs(self.pose.z - target.z) <= config.altitude_tolerance
@@ -973,15 +1337,14 @@ class Drone(Robot):
             self._reset_navigation()
             return True
 
-        self.move(
-            self.navigation_controller.compute_velocity(
-                current_pose=pose,
-                target_pose=target,
-                obstacle_poses=obstacle_poses,
-                dt=dt,
-            ),
-            dt,
+        velocity = self.navigation_controller.compute_velocity(
+            current_pose=pose,
+            target_pose=target,
+            obstacle_poses=obstacle_poses,
+            dt=dt,
         )
+        self._guard_vertical(velocity)
+        self.move(velocity, dt)
 
         if self.navigation_controller.is_goal_reached(self.pose, target):
             print(f"[Drone] {self.id} escape complete.")
@@ -1004,11 +1367,317 @@ class Drone(Robot):
         return False
 
     # * ========================================================
+    # * PLANNED ROUTE ABOVE THE ROOFS (MONITORING)
+    # * ========================================================
+
+    # After moving aside above the roofs (a station blocked for too long),
+    # the drone waits this long before coming back.
+    ASIDE_PAUSE = 3.0  # s
+
+    # Leaving the station along the street ends after this long even if the
+    # drone has not got all the way (e.g. something in the street).
+    LEAVE_TIMEOUT = 20.0  # s
+
+    # A coordinate within this of a street line (a multiple of the grid
+    # spacing) is on that street.
+    STREET_HALF_WIDTH = 0.25  # m
+
+    def _reset_route(self) -> None:
+        """Forget any planned route."""
+
+        # Destination, or None when not following a route.
+        self._route_dest: Pose | None = None
+        # "leave", "climb", "transit", "aside" or "descend".
+        self._route_phase: str | None = None
+        # Where the current leave/climb/aside phase is held, in x/y.
+        self._route_xy: tuple[float, float] = (0.0, 0.0)
+        # Altitude of a leave phase (the drone's altitude when it started).
+        self._route_z: float = 0.0
+        # Strict: anything below stops the final descent (a station, where
+        # nothing should be). Otherwise only something reaching above the
+        # destination's altitude does (the base, see BELOW_TARGET_MARGIN).
+        self._route_strict: bool = True
+        # Time in the current phase, and time blocked (climb or descent).
+        self._route_time: float = 0.0
+        self._route_blocked: float = 0.0
+        # Waiting above the destination this cycle.
+        self._route_waiting: bool = False
+
+    def _start_route(self, dest: Pose, strict_below: bool) -> None:
+        """Plan a route to dest above the roofs, from where the drone is.
+
+        On its station the drone first leaves along the street (see
+        _street_step). Below the escape altitude it climbs in place, at it
+        it crosses straight away.
+        """
+
+        config = self.navigation_controller.config
+
+        self._reset_route()
+        self._reset_navigation()
+        self._route_dest = dest.copy()
+        self._route_strict = strict_below
+
+        if self.on_station:
+            self._set_route_phase("leave", self._street_step(dest))
+
+        elif (
+            self.pose.z
+            >= config.escape_altitude - config.altitude_tolerance
+        ):
+            self._set_route_phase("transit")
+
+        else:
+            self._set_route_phase("climb", (self.pose.x, self.pose.y))
+
+    def _set_route_phase(
+        self,
+        phase: str,
+        xy: tuple[float, float] | None = None,
+    ) -> None:
+        self._route_phase = phase
+        self._route_z = self.pose.z
+        self._route_time = 0.0
+        self._route_blocked = 0.0
+        if xy is not None:
+            self._route_xy = xy
+        self.navigation_controller.reset()
+
+    def _street_step(self, toward: Pose) -> tuple[float, float]:
+        """A point leave_offset along the street the drone is on.
+
+        At an intersection, the street most toward `toward` (+x if it is
+        straight above). Between two intersections, along that street, in
+        the direction of `toward`. Off the road grid (e.g. at the base),
+        straight toward it.
+        """
+
+        step = self.monitoring_config.leave_offset
+        spacing = self._map_config.spacing
+        x, y = self.pose.x, self.pose.y
+        dx, dy = toward.x - x, toward.y - y
+
+        def on_line(value: float) -> bool:
+            return abs(value - round(value / spacing) * spacing) <= self.STREET_HALF_WIDTH
+
+        along_x = on_line(y)   # on a street running along x
+        along_y = on_line(x)   # on a street running along y
+
+        if along_x and along_y:
+            if abs(dy) > abs(dx):
+                along_x = False
+            else:
+                along_y = False
+
+        if along_x:
+            return (x + math.copysign(step, dx if dx else 1.0), y)
+
+        if along_y:
+            return (x, y + math.copysign(step, dy if dy else 1.0))
+
+        distance = math.hypot(dx, dy)
+
+        if distance < 1e-6:
+            return (x + step, y)
+
+        return (x + step * dx / distance, y + step * dy / distance)
+
+    def _something_below(self, dest: Pose) -> bool:
+        """Whether the final descent onto dest must wait (see _reset_route)."""
+
+        config = self.navigation_controller.config
+
+        if (
+            self.below_distance is None
+            or self.pose.z - dest.z <= config.altitude_tolerance
+        ):
+            return False
+
+        if self._route_strict:
+            return True
+
+        return (
+            self.below_distance
+            < self.pose.z - dest.z - self.BELOW_TARGET_MARGIN
+        )
+
+    def _route_move(
+        self,
+        target: Pose,
+        dt: float,
+        obstacle_poses: list[Pose] | None,
+        ignore_below: float | None = None,
+    ) -> bool:
+        """One APF step toward target with the up guard. True if held back."""
+
+        velocity = self.navigation_controller.compute_velocity(
+            current_pose=self.pose,
+            target_pose=target,
+            obstacle_poses=obstacle_poses,
+            ignore_obstacles_below=ignore_below,
+            dt=dt,
+        )
+        held = self._guard_vertical(velocity)
+        self.move(velocity, dt)
+        return held
+
+    def _fly_over(
+        self,
+        dt: float,
+        obstacle_poses: list[Pose] | None = None,
+    ) -> bool:
+        """One step of the planned route. True on arrival.
+
+        1. leave:   (on a station) move leave_offset along the street at the
+                    station altitude, out from under a replacement waiting
+                    above.
+        2. climb:   rise in place to escape_altitude. Paused while something
+                    is above; after climb_wait_timeout the drone moves
+                    another leave_offset along the street and tries again.
+        3. transit: cross straight to the destination above the roofs.
+        4. descend: drop vertically onto it. While something is below, it
+                    waits above (route_waiting); after station_wait_timeout
+                    it moves leave_offset aside above the roofs, pauses
+                    (ASIDE_PAUSE) and comes back, so a drone below that has
+                    to climb out can do so.
+
+        This is a planned route, not an escape: there is no stuck detection.
+        """
+
+        config = self.navigation_controller.config
+        dest = self._route_dest
+        phase = self._route_phase
+        pose = self.pose
+
+        self._route_time += dt
+        self._route_waiting = False
+
+        def at_xy(xy: tuple[float, float]) -> bool:
+            return (
+                math.hypot(xy[0] - pose.x, xy[1] - pose.y)
+                <= config.position_tolerance
+            )
+
+        if phase == "leave":
+            self._route_move(
+                Pose.from_coordinates(
+                    x=self._route_xy[0], y=self._route_xy[1],
+                    z=self._route_z, yaw=pose.yaw,
+                ),
+                dt,
+                obstacle_poses,
+            )
+
+            if at_xy(self._route_xy) or self._route_time >= self.LEAVE_TIMEOUT:
+                self._set_route_phase("climb", (self.pose.x, self.pose.y))
+
+            return False
+
+        if phase == "climb":
+            held = self._route_move(
+                Pose.from_coordinates(
+                    x=self._route_xy[0], y=self._route_xy[1],
+                    z=config.escape_altitude, yaw=dest.yaw,
+                ),
+                dt,
+                obstacle_poses,
+            )
+
+            self._route_blocked = self._route_blocked + dt if held else 0.0
+
+            if self._route_blocked >= config.climb_wait_timeout:
+                print(
+                    f"[Drone] {self.id} climb blocked from above; moving "
+                    f"{self.monitoring_config.leave_offset:.1f} m aside."
+                )
+                self._set_route_phase("leave", self._street_step(dest))
+
+            elif (
+                abs(self.pose.z - config.escape_altitude)
+                <= config.altitude_tolerance
+            ):
+                self._set_route_phase("transit")
+
+            return False
+
+        if phase in ("transit", "aside"):
+            xy = (dest.x, dest.y) if phase == "transit" else self._route_xy
+
+            if at_xy(xy):
+                if phase == "transit":
+                    self._set_route_phase("descend")
+                    return False
+
+                # Aside: pause, then go back.
+                self._stop()
+
+                if self._route_time >= self.ASIDE_PAUSE:
+                    self._set_route_phase("transit")
+
+                return False
+
+            self._route_move(
+                Pose.from_coordinates(
+                    x=xy[0], y=xy[1], z=config.escape_altitude, yaw=dest.yaw,
+                ),
+                dt,
+                obstacle_poses,
+                ignore_below=config.escape_altitude - self.ESCAPE_IGNORE_MARGIN,
+            )
+            # The pause above counts from arrival.
+            if phase == "aside":
+                self._route_time = 0.0
+
+            return False
+
+        # Descend.
+        if self._something_below(dest):
+            self._stop()
+            self._route_waiting = True
+            self._route_blocked += dt
+
+            if self._route_blocked >= self.monitoring_config.station_wait_timeout:
+                print(
+                    f"[Drone] {self.id} destination occupied below for "
+                    f"{self._route_blocked:.0f} s; moving aside."
+                )
+                # Along the street from the station (an intersection), back
+                # up to the escape altitude on the way.
+                self._set_route_phase(
+                    "aside",
+                    (dest.x + self.monitoring_config.leave_offset, dest.y),
+                )
+
+            return False
+
+        self._route_blocked = 0.0
+
+        self._route_move(
+            Pose.from_coordinates(
+                x=dest.x, y=dest.y, z=dest.z, yaw=pose.yaw,
+            ),
+            dt,
+            obstacle_poses,
+        )
+
+        if (
+            at_xy((dest.x, dest.y))
+            and abs(self.pose.z - dest.z) <= config.altitude_tolerance
+        ):
+            return True
+
+        return False
+
+    # * ========================================================
     # * EXPLORATION BEHAVIOR
     # * ========================================================
 
     def _execute_exploration(self, dt: float, obstacle_poses: list[Pose] | None = None) -> None:
         """Execute one exploration control cycle."""
+
+        if self._formation is not None:
+            self._execute_formation(dt, obstacle_poses)
+            return
 
         if self._current_target is None:
             self._complete_exploration_task()
@@ -1026,14 +1695,36 @@ class Drone(Robot):
         dt: float,
         obstacle_poses: list[Pose] | None = None,
     ) -> None:
-        """Execute one monitoring control cycle."""
+        """Execute one monitoring control cycle.
+
+        Monitoring is persistent: the drone flies to its station above the
+        roofs (see _fly_over), descends onto it and holds there until Mission
+        Control releases it (release_monitoring) or its battery runs low.
+        While holding, and while waiting above the station for it to clear,
+        it uses charge over time (see run).
+        """
 
         if self._monitoring_target is None:
-            self._complete_monitoring_task()
+            self._stop()
             return
 
-        if self._navigate_to(self._monitoring_target, dt, obstacle_poses):
-            self._complete_monitoring_task()
+        if self.on_station:
+            self._stop()
+            self._holding = True
+            return
+
+        if self._route_dest is None:
+            self._start_route(self._monitoring_target, strict_below=True)
+
+        if self._fly_over(dt, obstacle_poses):
+            self._reset_route()
+            self._stop()
+            self.on_station = True
+            self._holding = True
+            print(f"[Drone] {self.id} on station.")
+            return
+
+        self._holding = self._route_waiting
 
     # * ========================================================
     # * RETURN-TO-BASE BEHAVIOR
@@ -1044,7 +1735,19 @@ class Drone(Robot):
         dt: float,
         obstacle_poses: list[Pose] | None = None,
     ) -> None:
-        """Navigate back to the base, avoiding obstacles."""
+        """Navigate back to the base, avoiding obstacles.
+
+        A monitor comes home by its planned route above the roofs; any other
+        drone navigates normally (hopping only if stuck).
+        """
+
+        if self._route_dest is not None:
+            if self._fly_over(dt, obstacle_poses):
+                self._reset_route()
+                self._stop()
+                self.status = RobotStatus.CHARGING
+                self.return_completed = True
+            return
 
         if self._navigate_to(self.base_location, dt, obstacle_poses):
             self._stop()
@@ -1083,6 +1786,9 @@ class Drone(Robot):
             self.status = RobotStatus.IDLE
 
         self._reset_navigation()
+        self._reset_route()
+        self._monitoring_target = None
+        self.on_station = False
         self._stop()
 
     def _execute_charging(self, dt: float) -> None:
