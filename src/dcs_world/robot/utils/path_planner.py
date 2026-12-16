@@ -2,6 +2,8 @@ import heapq
 import itertools
 import math
 
+from typing import Callable
+
 from dcs_world.geometry import Position
 from dcs_world.infrastructure import RoadNetwork
 
@@ -17,7 +19,7 @@ class PathPlanner:
                 line and still block it. Obstacles always stand on a road, so
                 their position need not be exact: a point sensed on a 0.5 m
                 obstacle is at most 0.25 m off the centre line. Obstacles sit
-                20-80 % along a 2 m segment (at least 0.4 m from either
+                35-65 % along a 2 m segment (at least 0.7 m from either
                 intersection), so 0.3 m never blocks the crossing road.
         """
         self.obstacles: list[Position] = []
@@ -81,8 +83,14 @@ class PathPlanner:
         self,
         start: Position,
         goal: Position,
+        avoid: Callable[[Position, Position], bool] | None = None,
     ) -> list[Position] | None:
-        """Find the shortest unblocked road route using A*."""
+        """Find the shortest unblocked road route using A*.
+
+        Args:
+            avoid: Optional extra test; roads (from, to) for which it returns
+                True are not used (e.g. roads occupied by another robot).
+        """
 
         # Ensure the start and goal are valid intersections in the road network.
         if start not in self.road_network.roads:
@@ -154,6 +162,9 @@ class PathPlanner:
 
                 # Ignore roads blocked by obstacles.
                 if self.is_road_blocked(current, neighbor):
+                    continue
+
+                if avoid is not None and avoid(current, neighbor):
                     continue
 
                 # Calculate the cost of reaching the neighbor through the current

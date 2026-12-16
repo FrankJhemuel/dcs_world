@@ -1,6 +1,8 @@
 is_poi_probability: 0.5
 
 n_civ_range: [0, 10]
-clear_time_range: [1.0, 5.0]
+# Work (s of simulation time) one ground robot needs to clear a POI. Several
+# robots in the same building share it.
+clear_time_range: [20.0, 60.0]
 
 can_collapse_probability: 0.3

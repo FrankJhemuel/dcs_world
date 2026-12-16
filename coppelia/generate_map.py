@@ -281,7 +281,7 @@ def visualize_map(world_map):
     height = ROWS * SPACING
 
     # Ground centered at z = 0.
-    create_box(
+    ground = create_box(
         "GeneratedMap_Ground",
         [
             width / 2,
@@ -295,6 +295,11 @@ def visualize_map(world_map):
         ],
         [0.35, 0.35, 0.35]
     )
+
+    # Shapes are not solid by default: the ground robots would fall through.
+    # Only the ground is made solid. The edges of solid roads (1 cm high)
+    # would tilt the robots.
+    sim.setObjectInt32Param(ground, sim.shapeintparam_respondable, 1)
 
     visualize_roads(world_map)
     visualize_buildings(world_map)

@@ -21,7 +21,7 @@ class BuildingConfig:
     """Configuration parameters for building generation."""
     is_poi_probability: float = 0.5
     n_civ_range: tuple[int, int] = (0, 10)
-    clear_time_range: tuple[float, float] = (1.0, 5.0)
+    clear_time_range: tuple[float, float] = (20.0, 60.0)
     can_collapse_probability: float = 0.3
 
 

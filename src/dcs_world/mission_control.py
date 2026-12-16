@@ -4,6 +4,7 @@ import threading
 import queue
 
 from dcs_world.system import MissionControl
+from dcs_world.system.model.civilian_model import CivilianModel
 from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.system.model.robot_model import RobotModel
@@ -12,6 +13,12 @@ from dcs_world.system.model.robot_model import DeploymentState
 from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
+    CivilianMessage,
+    InvestigationFinishMessage,
+    InvestigationProgressMessage,
+    InvestigationResponseMessage,
+    InvestigationTaskMessage,
+    KnownObstaclesMessage,
     MonitoringResponseMessage,
     ObstacleMessage,
     POIMessage,
@@ -29,8 +36,13 @@ from dcs_world.communication.messages import (
 )
 
 from dcs_world.geometry import Pose
-from dcs_world.robot.formation import deployment_order, sort_members
+from dcs_world.robot.formation import (
+    FormationConfig,
+    deployment_order,
+    sort_members,
+)
 from dcs_world.system.deployment_queue import DeploymentQueue
+from dcs_world.system.investigation import InvestigationManager
 from dcs_world.system.monitoring import MonitoringManager
 
 # * ============================================================
@@ -54,6 +66,14 @@ MONITORING_RESPONSE_TOPIC = "drone_*.monitor.response"
 POI_DETECTION_TOPIC = "drone_*.poi"
 OBSTACLE_DETECTION_TOPIC = "drone_*.obstacle"
 
+# Ground robots
+GROUND_RETURN_COMPLETED_TOPIC = "ground_robot_*.return.completed"
+GROUND_OBSTACLE_DETECTION_TOPIC = "ground_robot_*.obstacle"
+INVESTIGATION_RESPONSE_TOPIC = "ground_robot_*.investigate.response"
+INVESTIGATION_PROGRESS_TOPIC = "ground_robot_*.investigate.progress"
+CIVILIANS_TOPIC = "ground_robot_*.civilians"
+KNOWN_OBSTACLES_TOPIC = "ground.obstacles"
+
 # * ============================================================
 # * GLOBAL VARIABLES
 # * ============================================================
@@ -65,6 +85,11 @@ mission_control = None
 deployments: DeploymentQueue | None = None
 monitoring: MonitoringManager | None = None
 
+# The same for ground robots: their own queue (they have their own deployment
+# point) and the investigations of POIs.
+ground_deployments: DeploymentQueue | None = None
+investigations: InvestigationManager | None = None
+
 subscribers = []
 publishers = []
 
@@ -72,6 +97,8 @@ exploration_publishers = {}
 monitoring_publishers = {}
 release_publishers = {}
 formation_publishers = {}
+investigation_publishers = {}
+finish_publishers = {}
 
 command_queue = queue.Queue()
 
@@ -136,7 +163,7 @@ def on_storage_response(msg: RobotManagementResponseMessage):
 
     if msg.status == RobotManagementStatus.SUCCEEDED:
 
-        drone = mission_control.get_drone(msg.id)
+        drone = mission_control.all_robots.get(msg.id)
 
         # Only the deployment state is updated locally. The operational
         # status (e.g. CHARGING) is reported by the drone itself.
@@ -199,21 +226,58 @@ def on_poi_message(msg: 'POIMessage'):
 
 
 def on_obstacle_message(msg: ObstacleMessage):
-    """Process incoming obstacle detections from drones."""
+    """Process incoming obstacle detections from drones and ground robots."""
 
     obstacle_model = ObstacleModel.from_status_message(msg)
+    is_new = msg.obstacle_id not in mission_control.obstacles
 
     try:
         mission_control.register_obstacle(obstacle_model)
 
     except ValueError as error:
         print(f"[MissionControl] Ignored obstacle detection: {error}")
+        return
+
+    # Ground robots plan around it from now on.
+    if is_new and len(publishers) > 2:
+        publishers[2].publish(
+            KnownObstaclesMessage(obstacles=sorted(mission_control.obstacles))
+        )
+
+# Investigation callbacks
+
+
+def on_investigation_response(msg: InvestigationResponseMessage):
+    """Process investigation responses received from a ground robot."""
+
+    print(
+        f"\n[MissionControl] Investigation response | "
+        f"Robot: {msg.id} | "
+        f"Status: {msg.status.name}"
+    )
+
+    if msg.reason:
+        print(f"[MissionControl] Reason: {msg.reason}")
+
+    investigations.on_response(msg)
+
+
+def on_investigation_progress(msg: InvestigationProgressMessage):
+    """Process the clearing work reported by a ground robot."""
+
+    investigations.on_progress(msg)
+
+
+def on_civilians(msg: CivilianMessage):
+    """Process the civilians found in a cleared building."""
+
+    mission_control.register_civilians(CivilianModel.from_status_message(msg))
 
 # Return completed callbacks
 
 
 def on_return_completed(msg: RobotReturnCompletedMessage):
-    """Process a drone return-completed event."""
+    """Process a robot's return-completed event."""
 
     print(
         f"\n[MissionControl] {msg.id} has returned to base."
@@ -240,6 +304,8 @@ def initialize_handles():
     monitoring_publishers.clear()
     release_publishers.clear()
     formation_publishers.clear()
+    investigation_publishers.clear()
+    finish_publishers.clear()
 
 # Publisher and subscriber initialization
 
@@ -298,6 +364,23 @@ def initialize_pubsub():
         callback=on_monitoring_response,
     )
 
+    # Ground robots
+
+    ground_subs = [
+        Subscriber(topic=topic, message_type=message_type, callback=callback)
+        for topic, message_type, callback in (
+            (GROUND_RETURN_COMPLETED_TOPIC, RobotReturnCompletedMessage,
+             on_return_completed),
+            (GROUND_OBSTACLE_DETECTION_TOPIC, ObstacleMessage,
+             on_obstacle_message),
+            (INVESTIGATION_RESPONSE_TOPIC, InvestigationResponseMessage,
+             on_investigation_response),
+            (INVESTIGATION_PROGRESS_TOPIC, InvestigationProgressMessage,
+             on_investigation_progress),
+            (CIVILIANS_TOPIC, CivilianMessage, on_civilians),
+        )
+    ]
+
     # ------------------------------------------------------
     # PUBLISHERS
     # ------------------------------------------------------
@@ -308,6 +391,10 @@ def initialize_pubsub():
 
     store_pub = Publisher(
         topic=STORE_TOPIC,
+    )
+
+    known_obstacles_pub = Publisher(
+        topic=KNOWN_OBSTACLES_TOPIC,
     )
 
     # ------------------------------------------------------
@@ -323,11 +410,13 @@ def initialize_pubsub():
         obstacle_sub,
         return_completed_sub,
         monitoring_response_sub,
+        *ground_subs,
     ])
 
     publishers.extend([
         deploy_pub,
         store_pub,
+        known_obstacles_pub,
     ])
 
 # Exploration publisher management
@@ -390,6 +479,36 @@ def get_formation_publisher(robot_id: str) -> Publisher:
 
     return formation_publishers[robot_id]
 
+# Investigation publisher management
+
+
+def get_investigation_publisher(robot_id: str) -> Publisher:
+    """Get or create an investigation publisher for a ground robot."""
+
+    if robot_id not in investigation_publishers:
+
+        investigation_publishers[robot_id] = Publisher(
+            topic=f"{robot_id}.investigate.request",
+            handshake=True,
+        )
+
+    return investigation_publishers[robot_id]
+
+
+def get_finish_publisher(robot_id: str) -> Publisher:
+    """Get or create a finish publisher for a ground robot.
+
+    No handshake: the message is repeated until the robot answers.
+    """
+
+    if robot_id not in finish_publishers:
+
+        finish_publishers[robot_id] = Publisher(
+            topic=f"{robot_id}.investigate.finish",
+        )
+
+    return finish_publishers[robot_id]
+
 # Message reception
 
 
@@ -420,12 +539,20 @@ def cleanup_pubsub():
     for publisher in release_publishers.values():
         publisher.close()
 
+    for publisher in investigation_publishers.values():
+        publisher.close()
+
+    for publisher in finish_publishers.values():
+        publisher.close()
+
     subscribers.clear()
     publishers.clear()
     exploration_publishers.clear()
     monitoring_publishers.clear()
     release_publishers.clear()
     formation_publishers.clear()
+    investigation_publishers.clear()
+    finish_publishers.clear()
 
 # * ============================================================
 # * ROBOT MANAGEMENT
@@ -449,7 +576,7 @@ def request_deployment(robot_id: str):
 
 
 def send_task(robot_id: str, message) -> None:
-    """Send a queued drone its task once it is deployed.
+    """Send a queued robot its task once it is deployed.
 
     Runs in the main loop, so a drone that never answers the publisher
     handshake is reported instead of stopping Mission Control. A monitoring
@@ -461,6 +588,10 @@ def send_task(robot_id: str, message) -> None:
 
     elif isinstance(message, MonitoringTaskMessage):
         publisher, what = get_monitoring_publisher(robot_id), "Monitoring station"
+
+    elif isinstance(message, InvestigationTaskMessage):
+        publisher = get_investigation_publisher(robot_id)
+        what = f"Investigation of {message.building_id}"
 
     else:
         raise TypeError(f"Unknown task message: {type(message).__name__}")
@@ -486,6 +617,12 @@ def release_monitor(robot_id: str, message: MonitoringReleaseMessage) -> None:
         return
 
     print(f"[MissionControl] {robot_id} released from monitoring.")
+
+
+def finish_investigation(robot_id: str, message: InvestigationFinishMessage) -> None:
+    """Tell a ground robot to leave its building (repeated until answered)."""
+
+    get_finish_publisher(robot_id).publish(message)
 
 # Storage
 
@@ -703,36 +840,70 @@ def prompt_number_of_drones(options, minimum=1):
 # Robot information
 
 
-def display_robots():
-    """Display all registered robots."""
+def describe_task(robot_id):
+    """What a robot is assigned to, for the robot list."""
 
-    robots = mission_control.all_robots
+    mission = monitoring.mission_of(robot_id)
+
+    if mission is not None:
+        return f" (monitoring task {mission.mission_id})"
+
+    job = investigations.job_of_robot(robot_id)
+
+    if job is not None:
+        return f" ({job.building_id})"
+
+    return ""
+
+
+def display_robots():
+    """Display all registered robots, drones first."""
 
     print("\n========== REGISTERED ROBOTS ==========")
 
-    if not robots:
+    if not mission_control.all_robots:
         print("No robots registered.")
         return
 
-    for robot in robots.values():
+    for title, robots in (
+        ("DRONES", mission_control.drones),
+        ("GROUND ROBOTS", mission_control.ground_robots),
+    ):
+        if not robots:
+            continue
 
-        mission = monitoring.mission_of(robot.id)
-        serving = (
-            f" (monitoring task {mission.mission_id})" if mission else ""
-        )
+        print(f" {title}")
 
-        print(
-            f"ID: {robot.id} | "
-            f"Type: {robot.robot_type} | "
-            f"Status: {robot.status.name} | "
-            f"Deployment: {robot.deployment_state.name} | "
-            f"Task: {robot.task_status.name}{serving} | "
-            f"SoC: {robot.soc:.1f}%"
-        )
+        for robot in robots.values():
+            print(
+                f"  ID: {robot.id} | "
+                f"Status: {robot.status.name} | "
+                f"Deployment: {robot.deployment_state.name} | "
+                f"Task: {robot.task_status.name}{describe_task(robot.id)} | "
+                f"SoC: {robot.soc:.1f}%"
+            )
 
     print("=======================================\n")
 
 # POI information
+
+
+def describe_poi(building_id):
+    """A POI's state: open, in progress or cleared."""
+
+    if building_id in mission_control.cleared:
+        civilians = mission_control.civilians_in(building_id)
+        found = "not reported" if civilians is None else civilians
+        return f"CLEARED, civilians: {found}"
+
+    progress = investigations.progress(building_id)
+    job = investigations.job_of_building(building_id)
+
+    if job is None:
+        return "OPEN" + (f" ({progress:.0%} done)" if progress else "")
+
+    robots = ", ".join(job.robots) or "waiting for a robot"
+    return f"IN PROGRESS {progress:.0%} ({robots})"
 
 
 def display_pois():
@@ -752,9 +923,13 @@ def display_pois():
         print(
             f"Building ID: {building.id} | "
             f"Position: ({building.position.x:.2f}, {building.position.y:.2f}) | "
+            f"{describe_poi(building_id)} | "
             f"Last detected by robot id: {poi.id}"
         )
 
+    print(
+        f"{len(mission_control.open_pois)} of {len(pois)} POIs not cleared yet."
+    )
     print("=====================================\n")
 
 # Obstacle information
@@ -786,23 +961,13 @@ def display_obstacles():
     )
     print("========================================\n")
 
-# Manual exploration menu
+# Single waypoint menu
 
 
 def menu_assign_exploration():
-    """Collect exploration task information from the user."""
-
-    print("\n========== ASSIGN EXPLORATION ==========")
+    """Ask for a drone and one waypoint."""
 
     robot_id = input("Drone ID: ").strip()
-
-    drone = mission_control.get_drone(robot_id)
-
-    if drone is None:
-        print(
-            f"[MissionControl] Drone not found: {robot_id}"
-        )
-        return
 
     try:
         x = float(input("Target X: "))
@@ -814,17 +979,8 @@ def menu_assign_exploration():
         print("[MissionControl] Invalid target coordinates.")
         return
 
-    target = Pose.from_coordinates(
-        x=x,
-        y=y,
-        z=z,
-        yaw=yaw,
-    )
+    command_queue.put(("exploration", (robot_id, x, y, z, yaw)))
 
-    assign_exploration_task(
-        robot_id=robot_id,
-        targets=[target],
-    )
 
 # Formation sweep planning menu
 
@@ -1081,7 +1237,196 @@ def menu_end_monitoring():
     command_queue.put(("end_monitoring", mission_id))
 
 
+# Investigation menus
+
+
+def parse_selection(text, count):
+    """Indices chosen from a list of count items ("2", "1,3,5", "all")."""
+
+    if text.strip().lower() == "all":
+        return list(range(count))
+
+    chosen = [int(part) - 1 for part in text.replace(" ", ",").split(",") if part]
+
+    if not chosen or not all(0 <= index < count for index in chosen):
+        raise ValueError("Selection out of range.")
+
+    return list(dict.fromkeys(chosen))
+
+
+def menu_investigate():
+    """Choose POIs and the total number of robots."""
+
+    print("\n========== INVESTIGATE POIs ==========")
+
+    pois = mission_control.open_pois
+
+    if not pois:
+        print("[MissionControl] No POIs to investigate.")
+        return
+
+    for k, building_id in enumerate(pois, start=1):
+        building = mission_control.map.get_building_by_id(building_id)
+        print(
+            f"{k:3d}. {building_id} "
+            f"({building.position.x:g}, {building.position.y:g}) | "
+            f"{describe_poi(building_id)}"
+        )
+
+    try:
+        chosen = [
+            pois[index] for index in parse_selection(
+                input("\nBuildings (e.g. 2 or 1,3,5 or all): "), len(pois)
+            )
+        ]
+
+    except ValueError:
+        print("[MissionControl] Invalid selection.")
+        return
+
+    active = [
+        building_id for building_id in chosen
+        if investigations.job_of_building(building_id) is not None
+    ]
+
+    if active and len(chosen) > 1:
+        print(
+            f"[MissionControl] Already being investigated, left out: "
+            f"{', '.join(active)}. Choose one of them alone to add robots."
+        )
+        chosen = [b for b in chosen if b not in active]
+        active = []
+
+        if not chosen:
+            return
+
+    options = investigations.options(chosen)
+
+    if options.unreachable:
+        print(
+            f"[MissionControl] No known route to: "
+            f"{', '.join(options.unreachable)}."
+        )
+
+    if options.ineligible:
+        print("[MissionControl] Not enough charge:")
+
+        for robot_id, (soc, needed) in options.ineligible.items():
+            print(f"  {robot_id}: {soc:.1f}% (needs {needed:.1f}%)")
+
+    if options.max_robots < 1:
+        print("[MissionControl] No ground robot can be sent now.")
+        return
+
+    print(f"\nAvailable robots: {', '.join(options.eligible)}")
+
+    if active:
+        print(f"{active[0]} is in progress; the robots are added to it.")
+
+    choice = input(
+        f"Number of robots in total [1-{options.max_robots}, "
+        f"Enter = {options.max_robots}]: "
+    ).strip()
+
+    try:
+        n = int(choice) if choice else options.max_robots
+
+    except ValueError:
+        n = 0
+
+    if not 1 <= n <= options.max_robots:
+        print("[MissionControl] Invalid number of robots.")
+        return
+
+    if active:
+        command_queue.put(("add_investigators", (active[0], n)))
+    else:
+        command_queue.put(("investigate", (chosen, n)))
+
+
+def menu_end_investigation():
+    """End an investigation: its robots drive home."""
+
+    print("\n========== END INVESTIGATION ==========")
+
+    if not investigations.investigations:
+        print("[MissionControl] No active investigations.")
+        return
+
+    for investigation in investigations.investigations.values():
+        print(
+            f" {investigation.investigation_id}. {investigation.n} robots, "
+            f"{len(investigation.cleared)} cleared"
+        )
+        for building_id in investigation.jobs:
+            print(f"      {building_id}: {describe_poi(building_id)}")
+
+    try:
+        investigation_id = int(input("\nInvestigation: ").strip())
+
+    except ValueError:
+        print("[MissionControl] Invalid investigation.")
+        return
+
+    if investigation_id not in investigations.investigations:
+        print(f"[MissionControl] No investigation {investigation_id}.")
+        return
+
+    confirm = input(
+        f"End investigation {investigation_id}? Its robots drive home [y/N]: "
+    ).strip().lower()
+
+    if confirm != "y":
+        print("[MissionControl] Cancelled.")
+        return
+
+    command_queue.put(("end_investigation", investigation_id))
+
+# Manual control menus
+
+
+def menu_deploy_robot():
+    command_queue.put(("deployment", input("Robot ID: ").strip()))
+
+
+def menu_store_robot():
+    command_queue.put(("storage", input("Robot ID: ").strip()))
+
+
 # Main menu
+
+# Grouped by task. Options are numbered in this order.
+MENU = (
+    ("INFORMATION", (
+        ("List robots", lambda: command_queue.put(("list_robots", None))),
+        ("List points of interest (POIs)", display_pois),
+        ("List detected obstacles", display_obstacles),
+    )),
+    ("EXPLORATION (drones)", (
+        ("Plan formation sweep", menu_plan_formation_sweep),
+        ("Send drone to a waypoint", menu_assign_exploration),
+    )),
+    ("MONITORING (drones)", (
+        ("Plan monitoring task", menu_plan_monitoring),
+        ("Modify monitoring task", menu_modify_monitoring),
+        ("End monitoring task", menu_end_monitoring),
+    )),
+    ("INVESTIGATION (ground robots)", (
+        ("Investigate POIs", menu_investigate),
+        ("End investigation", menu_end_investigation),
+    )),
+    ("MANUAL CONTROL (any robot)", (
+        ("Deploy robot", menu_deploy_robot),
+        ("Store robot", menu_store_robot),
+    )),
+)
+
+MENU_ACTIONS = {
+    str(number): action
+    for number, action in enumerate(
+        (action for _, options in MENU for _, action in options), start=1
+    )
+}
 
 
 def display_menu():
@@ -1091,17 +1436,17 @@ def display_menu():
     print("========================================")
     print("             MISSION CONTROL")
     print("========================================")
-    print("1. List registered robots")
-    print("2. Assign exploration task")
-    print("3. Request drone deployment")
-    print("4. Request drone storage")
-    print("5. Plan formation sweep (exploration)")
-    print("6. List registered points of interest (POIs)")
-    print("7. Plan monitoring mission")
-    print("8. List detected obstacles")
-    print("9. Modify monitoring task")
-    print("10. End monitoring task")
-    print("0. Exit")
+
+    number = 1
+
+    for title, options in MENU:
+        print(f" {title}")
+
+        for label, _ in options:
+            print(f"  {number:2d}. {label}")
+            number += 1
+
+    print("   0. Exit")
     print("========================================")
 
 # Menu input
@@ -1117,76 +1462,16 @@ def menu_input_loop():
         choice = input("Select an option: ").strip()
 
         if choice == "0":
-
             command_queue.put(("exit", None))
             break
 
-        elif choice == "1":
+        action = MENU_ACTIONS.get(choice)
 
-            command_queue.put(("list_robots", None))
-
-        elif choice == "2":
-
-            robot_id = input("Drone ID: ").strip()
-
-            try:
-                x = float(input("Target X: "))
-                y = float(input("Target Y: "))
-                z = float(input("Target Z: "))
-                yaw = float(input("Target Yaw (rad): "))
-
-                command_queue.put((
-                    "exploration",
-                    (robot_id, x, y, z, yaw),
-                ))
-
-            except ValueError:
-                print("[MissionControl] Invalid target coordinates.")
-
-        elif choice == "3":
-
-            robot_id = input("Drone ID: ").strip()
-
-            command_queue.put((
-                "deployment",
-                robot_id,
-            ))
-
-        elif choice == "4":
-
-            robot_id = input("Drone ID: ").strip()
-
-            command_queue.put((
-                "storage",
-                robot_id,
-            ))
-
-        elif choice == "5":
-
-            menu_plan_formation_sweep()
-
-        elif choice == "6":
-
-            display_pois()
-
-        elif choice == "7":
-
-            menu_plan_monitoring()
-
-        elif choice == "8":
-
-            display_obstacles()
-
-        elif choice == "9":
-
-            menu_modify_monitoring()
-
-        elif choice == "10":
-
-            menu_end_monitoring()
-
-        else:
+        if action is None:
             print("[MissionControl] Invalid option.")
+            continue
+
+        action()
 
 # Command processing
 
@@ -1282,6 +1567,33 @@ def process_commands():
 
             print(f"[MissionControl] Monitoring task {args} ended.")
 
+        elif command in ("investigate", "add_investigators", "end_investigation"):
+
+            try:
+                if command == "investigate":
+                    building_ids, n = args
+                    investigation = investigations.create(building_ids, n)
+                    done = (
+                        f"{investigation.investigation_id} started: "
+                        f"{len(building_ids)} buildings, {n} robots."
+                    )
+                elif command == "add_investigators":
+                    building_id, n = args
+                    investigation = investigations.add_robots(building_id, n)
+                    done = (
+                        f"{investigation.investigation_id} now uses "
+                        f"{investigation.n} robots."
+                    )
+                else:
+                    investigations.end(args)
+                    done = f"{args} ended."
+
+            except ValueError as error:
+                print(f"[MissionControl] {error}")
+                continue
+
+            print(f"[MissionControl] Investigation {done}")
+
     return True
 
 
@@ -1293,6 +1605,7 @@ def initialization():
     """Initialize Mission Control and communication."""
 
     global mission_control, deployments, monitoring
+    global ground_deployments, investigations
 
     # ------------------------------------------------------
     # MISSION CONTROL INITIALIZATION
@@ -1315,6 +1628,27 @@ def initialization():
         mission_control,
         deployments,
         release=release_monitor,
+    )
+
+    ground_deployments = DeploymentQueue(
+        mission_control,
+        FormationConfig(
+            pad_clearance=mission_control.ground_robot_config.pad_clearance,
+            pad_clear_timeout=mission_control.formation_config.pad_clear_timeout,
+        ),
+        deploy=request_deployment,
+        send=send_task,
+        store=request_storage,
+        fleet=lambda: mission_control.ground_robots,
+        in_the_way=lambda robot: investigations.blocks_pad(robot),
+        wait_for_pad=True,
+    )
+
+    investigations = InvestigationManager(
+        mission_control,
+        ground_deployments,
+        finish=finish_investigation,
+        store=request_storage,
     )
 
     # ------------------------------------------------------
@@ -1376,10 +1710,13 @@ def main():
             # Process user commands.
             running = process_commands()
 
-            # Deploy queued drones and keep the monitoring stations covered.
+            # Deploy queued robots, keep the monitoring stations covered and
+            # the investigations going.
             now = time.perf_counter()
             deployments.tick(now)
             monitoring.tick(now)
+            ground_deployments.tick(now)
+            investigations.tick(now)
 
             # Maintain execution frequency.
             elapsed = time.perf_counter() - loop_start

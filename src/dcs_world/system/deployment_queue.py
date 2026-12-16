@@ -1,4 +1,4 @@
-"""Non-blocking deployment of drones, one at a time, for any mission.
+"""Non-blocking deployment of robots, one at a time, for any mission.
 
 Mission Control adds a drone with the task message to send once it is
 deployed. Every tick the queue:
@@ -9,6 +9,10 @@ deployed. Every tick the queue:
   clear: no deployed drone within pad_clearance of the deployment point
   (whatever its task, including drones landing there). After
   pad_clear_timeout the next drone is deployed anyway, with a warning.
+
+Ground robots have their own queue (the fleet argument) with their own
+deployment point. Theirs never deploys onto an occupied point (wait_for_pad):
+unlike a drone, a ground robot can't move over another one.
 
 Pure: the deployment request, the send and the storage request are
 callbacks, so the queue runs in tests without a broker.
@@ -44,13 +48,30 @@ class DeploymentQueue:
         send: Callable[[str, Any], None],
         store: Callable[[str], None],
         notify: Callable[[str], None] = print,
+        fleet: Callable[[], dict] | None = None,
+        in_the_way: Callable[[Any], bool] = lambda robot: True,
+        wait_for_pad: bool = False,
     ):
+        """
+        Args:
+            fleet: Returns the robots this queue deploys, by ID. Defaults to
+                Mission Control's drones.
+            in_the_way: Whether a deployed robot near the pad blocks it (a
+                ground robot inside a building does not).
+            wait_for_pad: After pad_clear_timeout, warn once and keep waiting
+                instead of deploying anyway.
+        """
+
         self.mission_control = mission_control
         self.config = config
         self._deploy = deploy
         self._send = send
         self._store = store
         self._notify = notify
+        self._fleet = fleet or (lambda: mission_control.drones)
+        self._in_the_way = in_the_way
+        self._wait_for_pad = wait_for_pad
+        self._warned = False
 
         self.entries: list[_Entry] = []
         self._last_deploy: float = float("-inf")
@@ -111,15 +132,16 @@ class DeploymentQueue:
             drone.deployment_state == DeploymentState.DEPLOYED
             and math.hypot(drone.pose.x - pad[0], drone.pose.y - pad[1])
             < self.config.pad_clearance
-            for drone in self.mission_control.drones.values()
+            and self._in_the_way(drone)
+            for drone in self._fleet().values()
         )
 
     def tick(self, now: float) -> None:
-        mc = self.mission_control
+        fleet = self._fleet()
 
         # Deployed drones get their task (or are stored if cancelled).
         for entry in list(self.entries):
-            drone = mc.get_drone(entry.drone_id)
+            drone = fleet.get(entry.drone_id)
 
             if drone is None:
                 self.entries.remove(entry)
@@ -155,7 +177,7 @@ class DeploymentQueue:
             return
 
         entry = waiting[0]
-        drone = mc.get_drone(entry.drone_id)
+        drone = fleet[entry.drone_id]
         home = drone.base_location
 
         if self._ready_since is None:
@@ -163,6 +185,15 @@ class DeploymentQueue:
 
         if home is not None and not self._pad_clear((home.x, home.y)):
             if now - self._ready_since < self.config.pad_clear_timeout:
+                return
+
+            if self._wait_for_pad:
+                if not self._warned:
+                    self._warned = True
+                    self._notify(
+                        f"[MissionControl] {entry.drone_id} is waiting: the "
+                        f"deployment point is occupied."
+                    )
                 return
 
             self._notify(
@@ -174,4 +205,5 @@ class DeploymentQueue:
         entry.requested_at = now
         self._last_deploy = now
         self._ready_since = None
+        self._warned = False
         self._deploy(entry.drone_id)

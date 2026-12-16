@@ -5,6 +5,12 @@ from dcs_world.infrastructure import Building, Obstacle, RoadNetwork
 from dcs_world.geometry.position import Position
 from dcs_world.config.config_loader import ConfigLoader
 
+# Where an obstacle stands along its road segment (fractions of its length).
+# Keeps it clear of the intersections: with 0.5 m obstacles on 2 m segments,
+# 0.45 m stays free around every intersection's centre, enough for a ground
+# robot to turn there.
+OBSTACLE_ROAD_RANGE = (0.35, 0.65)
+
 
 @dataclass
 class MapConfig:
@@ -180,7 +186,7 @@ class Map:
                 end = intersections[row][col + 1]
 
                 # Place the obstacle between the intersections.
-                t = rng.uniform(0.2, 0.8)
+                t = rng.uniform(*OBSTACLE_ROAD_RANGE)
 
                 position = Position(
                     start.x + t * (end.x - start.x),
@@ -202,7 +208,7 @@ class Map:
                 end = intersections[row + 1][col]
 
                 # Place the obstacle between the intersections.
-                t = rng.uniform(0.2, 0.8)
+                t = rng.uniform(*OBSTACLE_ROAD_RANGE)
 
                 position = Position(
                     start.x + t * (end.x - start.x),

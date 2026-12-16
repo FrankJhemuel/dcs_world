@@ -11,7 +11,12 @@ from dcs_world.communication.messages import (
 )
 from dcs_world.geometry import Pose
 
-from dcs_world.coppelia.utils import DRONE_ID_SIGNAL
+from dcs_world.coppelia.utils import (
+    DRONE_ID_SIGNAL,
+    GROUND_ROBOT_ID_SIGNAL,
+    set_detectable,
+    set_model_present,
+)
 
 
 # * ============================================================
@@ -19,9 +24,21 @@ from dcs_world.coppelia.utils import DRONE_ID_SIGNAL
 # * ============================================================
 
 NUM_DRONES = 5
-DRONE_NAME_PREFIX = "drone"
+NUM_GROUND_ROBOTS = 3
 
-DRONE_MODEL_FILENAME = "drone.ttm"
+# The ground robots are scaled by this when loaded, so they can turn in the
+# streets. Scales everything, also the range of prox_front. 1.0 = as saved.
+GROUND_ROBOT_SCALE = 0.75
+
+# The robots to load: ID prefix, number, model file, deployment point (a dummy
+# under the base), the signal that keeps their IDs unique, and the scale.
+# Robots whose model or deployment point is missing are skipped with a warning.
+FLEETS = (
+    ("drone", NUM_DRONES, "drone.ttm",
+     "../DeploymentPoint", DRONE_ID_SIGNAL, 1.0),
+    ("ground_robot", NUM_GROUND_ROBOTS, "ground_robot.ttm",
+     "../GroundDeploymentPoint", GROUND_ROBOT_ID_SIGNAL, GROUND_ROBOT_SCALE),
+)
 
 DEPLOY_TOPIC = "base.deploy"
 STORE_TOPIC = "base.store"
@@ -39,33 +56,16 @@ def sysCall_init():
     sim = require("sim")
 
     # ------------------------------------------------------
-    # MODEL PROPERTIES
-    # ------------------------------------------------------
-
-    global INACTIVE_PROPERTIES
-
-    INACTIVE_PROPERTIES = (
-        sim.modelproperty_not_visible
-        | sim.modelproperty_not_dynamic
-        | sim.modelproperty_not_respondable
-    )
-
-    # ------------------------------------------------------
-    # SIMULATION OBJECTS
-    # ------------------------------------------------------
-
-    self.base_handle = sim.getObject("..")
-
-    self.deployment_point = sim.getObject(
-        "../DeploymentPoint"
-    )
-
-    # ------------------------------------------------------
     # ROBOT REGISTRY
     # ------------------------------------------------------
 
-    self.drones = {}
+    self.robots = {}             # ID -> model handle
+    self.deployment_points = {}  # ID -> dummy handle
     self.model_properties = {}
+
+    # Robots that are out. Not the same as visible: a ground robot hides
+    # itself while it is inside a building.
+    self.deployed = set()
 
     # ------------------------------------------------------
     # COMMUNICATION REGISTRY
@@ -100,13 +100,14 @@ def sysCall_init():
     )
 
     # ------------------------------------------------------
-    # INITIALIZE DRONE INVENTORY
+    # LOAD THE ROBOTS
     # ------------------------------------------------------
 
-    initialize_drone_inventory()
+    for fleet in FLEETS:
+        load_fleet(*fleet)
 
     print(
-        f"[Base] Initialized with {len(self.drones)} drones."
+        f"[Base] Initialized with {len(self.robots)} robots."
     )
 
 
@@ -137,7 +138,7 @@ def sysCall_cleanup():
     self.store_response_publisher.close()
 
     # ------------------------------------------------------
-    # PER-DRONE PUBLISHERS
+    # PER-ROBOT PUBLISHERS
     # ------------------------------------------------------
 
     for publisher in self.pose_publishers.values():
@@ -150,40 +151,41 @@ def sysCall_cleanup():
         publisher.close()
 
     # ------------------------------------------------------
-    # REMOVE LOADED DRONE MODELS
+    # REMOVE LOADED MODELS
     # ------------------------------------------------------
     # Models loaded with sim.loadModel during simulation are NOT removed
     # automatically when the simulation stops. Without this, every
-    # start/stop cycle adds NUM_DRONES more drones (each with its own
+    # start/stop cycle adds another set of robots (each with its own
     # Python script process), which eventually exhausts memory.
 
-    remove_drone_models()
+    remove_models()
 
     print("[Base] Stopped.")
 
 
-def remove_drone_models():
-    """Remove all drone models loaded by this script."""
+def remove_models():
+    """Remove all robot models loaded by this script."""
 
-    for id, drone_handle in self.drones.items():
+    for id, robot_handle in self.robots.items():
         try:
-            if sim.isHandle(drone_handle):
-                # Delayed: removing it right away destroys the drone's script
+            if sim.isHandle(robot_handle):
+                # Delayed: removing it right away destroys the robot's script
                 # interpreter while the scripts are being cleaned up, which
                 # crashed CoppeliaSim on stop (free(): invalid pointer).
-                sim.removeModel(drone_handle, True)
+                sim.removeModel(robot_handle, True)
         except Exception as error:
             print(f"[Base] Failed to remove {id}: {error}")
 
-    self.drones.clear()
+    self.robots.clear()
     self.model_properties.clear()
 
 
 # * ============================================================
-# * DRONE INVENTORY
+# * ROBOT INVENTORY
 # * ============================================================
 
-def initialize_drone_inventory():
+def load_fleet(prefix, count, model_filename, point_path, id_signal, scale):
+    """Load `count` robots of one kind, stored at their deployment point."""
 
     # ------------------------------------------------------
     # RESOLVE MODEL PATH
@@ -200,95 +202,80 @@ def initialize_drone_inventory():
         "model"
     )
 
-    drone_model_path = os.path.join(
+    model_path = os.path.join(
         model_dir,
-        DRONE_MODEL_FILENAME
+        model_filename
     )
 
-    if not os.path.isfile(drone_model_path):
-        raise FileNotFoundError(
-            f"Drone model not found: {drone_model_path}"
+    deployment_point = sim.getObject(point_path, {"noError": True})
+
+    if not os.path.isfile(model_path):
+        print(f"[Base] WARNING: no {prefix} loaded, model not found: {model_path}")
+        return
+
+    if deployment_point == -1:
+        print(
+            f"[Base] WARNING: no {prefix} loaded, the base has no "
+            f"{point_path.removeprefix('../')} dummy."
         )
+        return
 
     # ------------------------------------------------------
     # DETERMINE INITIAL ID COUNTER
     # ------------------------------------------------------
 
-    counter = sim.getInt32Signal(DRONE_ID_SIGNAL)
+    counter = sim.getInt32Signal(id_signal)
 
     if counter is None:
         counter = 0
 
     # ------------------------------------------------------
-    # DEPLOYMENT POSITION
+    # LOAD MODELS
     # ------------------------------------------------------
 
-    position = sim.getObjectPosition(
-        self.deployment_point,
-        -1
-    )
+    for i in range(count):
 
-    orientation = sim.getObjectOrientation(
-        self.deployment_point,
-        -1
-    )
-
-    # ------------------------------------------------------
-    # LOAD DRONE MODELS
-    # ------------------------------------------------------
-
-    for i in range(NUM_DRONES):
-
-        id = f"{DRONE_NAME_PREFIX}_{counter + i + 1}"
+        id = f"{prefix}_{counter + i + 1}"
 
         print(f"[Base] Loading {id}...")
 
         # Load model
-        drone_handle = sim.loadModel(
-            drone_model_path
+        robot_handle = sim.loadModel(
+            model_path
         )
+
+        # Before the robot's script starts, which measures the model.
+        if scale != 1.0:
+            sim.scaleObjects([robot_handle], scale, False)
 
         # Assign model alias
         sim.setObjectAlias(
-            drone_handle,
+            robot_handle,
             id
         )
 
-        # --------------------------------------------------
-        # INITIAL POSITION
-        # --------------------------------------------------
-
-        sim.setObjectPosition(
-            drone_handle,
-            -1,
-            position
-        )
-
-        sim.setObjectOrientation(
-            drone_handle,
-            -1,
-            orientation
-        )
+        self.deployment_points[id] = deployment_point
+        move_to_deployment_point(robot_handle, id)
 
         # --------------------------------------------------
         # SAVE ORIGINAL MODEL PROPERTIES
         # --------------------------------------------------
 
         self.model_properties[id] = (
-            sim.getModelProperty(drone_handle)
+            sim.getModelProperty(robot_handle)
         )
 
         # --------------------------------------------------
-        # DEACTIVATE DRONE
+        # DEACTIVATE
         # --------------------------------------------------
 
-        deactivate_drone(drone_handle)
+        deactivate_robot(robot_handle)
 
         # --------------------------------------------------
         # REGISTER MODEL HANDLE
         # --------------------------------------------------
 
-        self.drones[id] = drone_handle
+        self.robots[id] = robot_handle
 
         # --------------------------------------------------
         # COMMUNICATION PUBLISHERS
@@ -310,15 +297,15 @@ def initialize_drone_inventory():
 
     # Reserve the IDs used above so any other ID allocation
     # (see dcs_world.coppelia.utils) does not collide with them.
-    sim.setInt32Signal(DRONE_ID_SIGNAL, counter + NUM_DRONES)
+    sim.setInt32Signal(id_signal, counter + count)
 
     print(
-        f"[Base] Successfully loaded {NUM_DRONES} drones."
+        f"[Base] Successfully loaded {count} {prefix}s."
     )
 
 
 # * ============================================================
-# * DRONE DEPLOYMENT
+# * DEPLOYMENT
 # * ============================================================
 
 def on_deploy(message: RobotDeploymentMessage):
@@ -331,21 +318,14 @@ def on_deploy(message: RobotDeploymentMessage):
         # VALIDATION
         # --------------------------------------------------
 
-        drone_handle = self.drones.get(id)
+        robot_handle = self.robots.get(id)
 
-        if drone_handle is None:
+        if robot_handle is None:
             raise ValueError(
-                f"Unknown drone: {id}"
+                f"Unknown robot: {id}"
             )
 
-        current_properties = sim.getModelProperty(
-            drone_handle
-        )
-
-        if not (
-            current_properties
-            & sim.modelproperty_not_visible
-        ):
+        if id in self.deployed:
             raise ValueError(
                 f"{id} is already deployed."
             )
@@ -354,23 +334,24 @@ def on_deploy(message: RobotDeploymentMessage):
         # MOVE TO THE DEPLOYMENT POINT
         # --------------------------------------------------
 
-        pose = move_to_deployment_point(drone_handle)
+        pose = move_to_deployment_point(robot_handle, id)
 
         # --------------------------------------------------
-        # SYNCHRONIZE INTERNAL DRONE POSE
+        # SYNCHRONIZE INTERNAL POSE
         # --------------------------------------------------
 
-        # Also makes the deployment point the drone's home.
+        # Also makes the deployment point the robot's home.
         self.pose_publishers[id].publish(pose)
 
         # --------------------------------------------------
-        # ACTIVATE DRONE
+        # ACTIVATE
         # --------------------------------------------------
 
-        activate_drone(
-            drone_handle,
+        activate_robot(
+            robot_handle,
             id
         )
+        self.deployed.add(id)
 
         self.activation_publishers[id].publish(
             RobotActivationMessage(id=id)
@@ -406,7 +387,7 @@ def on_deploy(message: RobotDeploymentMessage):
 
 
 # * ============================================================
-# * DRONE STORAGE
+# * STORAGE
 # * ============================================================
 
 def on_store(message: RobotStorageMessage):
@@ -419,41 +400,38 @@ def on_store(message: RobotStorageMessage):
         # VALIDATION
         # --------------------------------------------------
 
-        drone_handle = self.drones.get(id)
+        robot_handle = self.robots.get(id)
 
-        if drone_handle is None:
+        if robot_handle is None:
             raise ValueError(
-                f"Unknown drone: {id}"
+                f"Unknown robot: {id}"
             )
 
-        current_properties = sim.getModelProperty(
-            drone_handle
-        )
-
-        if current_properties & sim.modelproperty_not_visible:
+        if id not in self.deployed:
             raise ValueError(
                 f"{id} is already stored."
             )
 
         # --------------------------------------------------
-        # DEACTIVATE DRONE
+        # DEACTIVATE
         # --------------------------------------------------
 
         self.deactivation_publishers[id].publish(
             RobotDeactivationMessage(id=id)
         )
 
-        deactivate_drone(drone_handle)
+        deactivate_robot(robot_handle)
+        self.deployed.discard(id)
 
         # --------------------------------------------------
         # BACK TO THE DEPLOYMENT POINT
         # --------------------------------------------------
 
-        # A stored drone is always at home, even if it was stored in the
-        # middle of a flight. Only the model is moved here: the drone resets
+        # A stored robot is always at home, even if it was stored in the
+        # middle of a task. Only the model is moved here: the robot resets
         # its own pose to its home when it is deactivated, so no second
-        # message can reach it while it is still flying.
-        move_to_deployment_point(drone_handle)
+        # message can reach it while it is still moving.
+        move_to_deployment_point(robot_handle, id)
 
         print(f"[Base] Stored {id}.")
 
@@ -508,60 +486,51 @@ def publish_management_response(
 # * MODEL ACTIVATION
 # * ============================================================
 
-def activate_drone(
-    drone_handle: int,
+def activate_robot(
+    robot_handle: int,
     id: str
 ):
 
-    original_properties = self.model_properties[id]
-
     sim.setModelProperty(
-        drone_handle,
-        original_properties
+        robot_handle,
+        self.model_properties[id]
     )
 
-    set_drone_detectable(drone_handle, True)
+    set_detectable(sim, robot_handle, True)
 
 
-def deactivate_drone(drone_handle: int):
+def deactivate_robot(robot_handle: int):
 
-    properties = sim.getModelProperty(
-        drone_handle
-    )
-
-    sim.setModelProperty(
-        drone_handle,
-        properties | INACTIVE_PROPERTIES
-    )
-
-    set_drone_detectable(drone_handle, False)
+    set_model_present(sim, robot_handle, False)
 
 # * ============================================================
 # * HELPER FUNCTIONS
 # * ============================================================
 
 
-def move_to_deployment_point(drone_handle: int) -> Pose:
-    """Put the drone model at the deployment point and return that pose."""
+def move_to_deployment_point(robot_handle: int, id: str) -> Pose:
+    """Put a robot model at its deployment point and return that pose."""
+
+    deployment_point = self.deployment_points[id]
 
     position = sim.getObjectPosition(
-        self.deployment_point,
+        deployment_point,
         -1
     )
 
     orientation = sim.getObjectOrientation(
-        self.deployment_point,
+        deployment_point,
         -1
     )
 
     sim.setObjectPosition(
-        drone_handle,
+        robot_handle,
         -1,
         position
     )
 
     sim.setObjectOrientation(
-        drone_handle,
+        robot_handle,
         -1,
         orientation
     )
@@ -572,24 +541,3 @@ def move_to_deployment_point(drone_handle: int) -> Pose:
         z=position[2],
         yaw=orientation[2]
     )
-
-
-def set_drone_detectable(drone_handle: int, enabled: bool):
-    """Enable or disable proximity sensor detectability."""
-
-    shapes = sim.getObjectsInTree(
-        drone_handle,
-        sim.object_shape_type,
-        0
-    )
-
-    for shape in shapes:
-
-        properties = sim.getObjectSpecialProperty(shape)
-
-        if enabled:
-            properties |= sim.objectspecialproperty_detectable
-        else:
-            properties &= ~sim.objectspecialproperty_detectable
-
-        sim.setObjectSpecialProperty(shape, properties)

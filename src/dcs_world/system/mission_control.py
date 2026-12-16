@@ -9,6 +9,7 @@ from dcs_world.robot.formation import FormationConfig, area_rows, required_soc
 from dcs_world.robot.navigation.navigation_controller import (
     NavigationControllerConfig,
 )
+from dcs_world.robot.ground_robot_config import GroundRobotConfig
 from dcs_world.robot.robot import RobotConfig
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.robot.utils.robot_status import RobotStatus
@@ -83,12 +84,18 @@ class MissionControl:
             "formation_config.yaml",
             FormationConfig,
         )
+        self.ground_robot_config: GroundRobotConfig = ConfigLoader.load(
+            "ground_robot_config.yaml",
+            GroundRobotConfig,
+        )
 
         # * ====================================================
         # * ENVIRONMENTAL OBSERVATIONS
         # * ====================================================
 
+        # Civilians found, one entry per cleared building.
         self.civilians: list[CivilianModel] = []
+        self.cleared: set[str] = set()   # building IDs
         self.obstacles: dict[str, ObstacleModel] = {}
         self.pois: dict[str, POIModel] = {}
 
@@ -127,6 +134,22 @@ class MissionControl:
     # * ========================================================
     # * ROBOT MANAGEMENT - TASKS
     # * ========================================================
+
+    def ground_candidates(self) -> dict[str, RobotModel]:
+        """Ground robots that could get a task, whatever their charge: stored
+        ones (idle or charging) and deployed ones without a task."""
+
+        return {
+            robot_id: robot
+            for robot_id, robot in self.ground_robots.items()
+            if (
+                robot.deployment_state == DeploymentState.STORED
+                and robot.status in (RobotStatus.IDLE, RobotStatus.CHARGING)
+            ) or (
+                robot.deployment_state == DeploymentState.DEPLOYED
+                and robot.status == RobotStatus.IDLE
+            )
+        }
 
     def get_available_robots_for_task(
         self,
@@ -391,6 +414,32 @@ class MissionControl:
             return
 
         self.pois[poi_model.building_id] = poi_model
+
+    @property
+    def open_pois(self) -> list[str]:
+        """IDs of the POIs not cleared yet."""
+
+        return [poi for poi in self.pois if poi not in self.cleared]
+
+    def register_civilians(self, civilian_model: CivilianModel) -> None:
+        """Store what was found in a building (the latest report counts)."""
+
+        self.civilians = [
+            known for known in self.civilians
+            if known.building_position != civilian_model.building_position
+        ]
+        self.civilians.append(civilian_model)
+
+    def civilians_in(self, building_id: str) -> int | None:
+        """Civilians found in a building, or None if nothing was reported."""
+
+        building = self.map.get_building_by_id(building_id)
+
+        for found in self.civilians:
+            if found.building_position == building.position:
+                return found.n_civilians
+
+        return None
 
     # ------------------------------------------------------
     # OBSTACLE HANDLING

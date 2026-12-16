@@ -1,6 +1,6 @@
 # dcs_world
 
-A Python library and CoppeliaSim setup for simulating a fleet of drones that explore and monitor a procedurally generated city grid, coordinated by an external Mission Control application.
+A Python library and CoppeliaSim setup for simulating a fleet of drones that explore and monitor a procedurally generated city grid, and ground robots that clear the buildings found, coordinated by an external Mission Control application.
 
 > **Note:** This project is under active development. Its structure and APIs may change.
 
@@ -20,6 +20,10 @@ A Python library and CoppeliaSim setup for simulating a fleet of drones that exp
     - [Navigation and Obstacle Avoidance](#navigation-and-obstacle-avoidance)
     - [Formation Sweep](#formation-sweep)
     - [Monitoring](#monitoring)
+  - [Ground Robots](#ground-robots)
+    - [Investigation](#investigation)
+    - [Driving](#driving)
+    - [The Ground Robot Model](#the-ground-robot-model)
   - [Communication](#communication)
   - [Configuration](#configuration)
   - [Development](#development)
@@ -37,10 +41,12 @@ The system runs as several independent processes that communicate over a ZeroMQ 
 │  (terminal menu app) │        │                                         │
 │                      │        │  generate_map.py   builds the city      │
 │  - robot registry    │        │  base.py           loads/deploys/stores │
-│  - drone selection   │        │                    the drones           │
+│  - drone selection   │        │                    the robots           │
 │  - monitoring tasks  │        │                                         │
-│  - POI registry      │        │  drone.py (x N)    runs each drone's    │
-│  - obstacle registry │        │                    control loop         │
+│  - investigations    │        │  drone.py (x N)    runs each drone's    │
+│  - POI registry      │        │                    control loop         │
+│  - obstacle registry │        │  ground_robot.py   the same for each    │
+│                      │        │    (x N)           ground robot         │
 └──────────┬───────────┘        │                                         │
            │                    └────────────────────┬────────────────────┘
            │        ┌────────────────────────┐       │
@@ -50,7 +56,7 @@ The system runs as several independent processes that communicate over a ZeroMQ 
 ```
 
 - **`src/dcs_world`** contains the library: robot models, navigation, formation sweeps, monitoring missions, the world/map model, mission planning and the messaging layer. It has no dependency on CoppeliaSim and can be used on its own.
-- **`coppelia/`** contains the scripts attached to objects in CoppeliaSim, the scenes and the drone model. The scripts are thin adapters: they read and write the simulator state and delegate all logic to `dcs_world`.
+- **`coppelia/`** contains the scripts attached to objects in CoppeliaSim, the scenes and the robot models. The scripts are thin adapters: they read and write the simulator state and delegate all logic to `dcs_world`.
 - **Mission Control** and the **broker** are console entry points of the package.
 
 Both CoppeliaSim and Mission Control generate the map from the same `config/map_config.yaml`, so building IDs and positions match on both sides without being transmitted.
@@ -63,8 +69,9 @@ dcs_world/
 ├── coppelia/
 │   ├── base.py                  Script for the base object
 │   ├── drone.py                 Script for each drone model
+│   ├── ground_robot.py          Script for each ground robot model
 │   ├── generate_map.py          Script that builds the map in the scene
-│   ├── model/drone.ttm          Drone model loaded by the base at runtime
+│   ├── model/                   Models loaded by the base at runtime (drone.ttm, ground_robot.ttm)
 │   └── scene/
 │       ├── dcs_sim.ttt          Main simulation scene
 │       ├── drone.ttt            Scene containing a single drone
@@ -77,10 +84,11 @@ dcs_world/
     ├── infrastructure/          Building (with POI status), Obstacle, RoadNetwork
     ├── robot/                   Robot, Drone, GroundRobot
     │   ├── formation/           Decentralized formation sweep (row split, formation keeping)
-    │   ├── navigation/          Proportional navigation controller with obstacle repulsion
+    │   ├── navigation/          Drones: proportional controller with obstacle repulsion.
+    │   │                        Ground robots: road navigator, right of way, wheel speeds
     │   └── utils/               Status enums, A* path planner
     ├── system/                  MissionControl class and the models it keeps of robots/POIs/obstacles,
-    │                            the deployment queue and the monitoring manager
+    │                            the deployment queue, the monitoring and the investigation manager
     ├── world/                   Procedural grid map generation
     └── mission_control.py       Mission Control application (entry point)
 ```
@@ -133,7 +141,7 @@ include ../drone.py
 
 Relative paths are resolved from the scene's folder (`coppelia/scene/`). Use `../base.py` for the base and `../generate_map.py` for the map object.
 
-The drone script must be set in **`coppelia/model/drone.ttm`**, because the base loads drones from that model file at simulation start. Save the model after changing its script.
+The drone script must be set in **`coppelia/model/drone.ttm`**, because the base loads drones from that model file at simulation start. Save the model after changing its script. The same goes for **`coppelia/model/ground_robot.ttm`**, whose stub includes `../ground_robot.py`; see [The Ground Robot Model](#the-ground-robot-model) for what else that model needs.
 
 If the scripts are pasted in instead of included, they must be pasted and saved again after every change.
 
@@ -151,7 +159,7 @@ uv run mission_control
 
 3. Open `coppelia/scene/dcs_sim.ttt` in CoppeliaSim and start the simulation.
 
-On start, the scene generates the map, and the base loads 5 drones (`drone_1` … `drone_5`) in the stored state. The drones announce themselves to Mission Control, which registers them automatically. Mission Control can also be started after the simulation: stored drones repeat their status once per second.
+On start, the scene generates the map, and the base loads 5 drones (`drone_1` … `drone_5`) in the stored state, as well as 3 ground robots (`ground_robot_1` … `ground_robot_3`) if their model and the `GroundDeploymentPoint` dummy exist. The robots announce themselves to Mission Control, which registers them automatically. Mission Control can also be started after the simulation: stored drones repeat their status once per second.
 
 Stopping the simulation removes the generated map and the loaded drones, so the scene is clean for the next run.
 
@@ -160,20 +168,22 @@ Stopping the simulation removes the generated map and the loaded drones, so the 
 | Option | Action |
 |---|---|
 | 1 | List registered robots with their status, deployment state, task and battery |
-| 2 | Send a single-waypoint exploration task to a drone |
-| 3 | Deploy a drone |
-| 4 | Store a drone |
-| 5 | Plan a formation sweep (exploration) over the whole map or a custom area |
-| 6 | List the points of interest (POIs) found so far |
-| 7 | Plan a monitoring mission over the whole map or a custom area |
-| 8 | List the ground obstacles detected so far |
-| 9 | Change the number of drones of a monitoring task |
-| 10 | End a monitoring task |
+| 2 | List the points of interest (POIs) found so far: open, in progress or cleared (with the civilians found) |
+| 3 | List the ground obstacles detected so far |
+| 4 | Plan a formation sweep (exploration) over the whole map or a custom area |
+| 5 | Send a drone to a single waypoint |
+| 6 | Plan a monitoring mission over the whole map or a custom area |
+| 7 | Change the number of drones of a monitoring task |
+| 8 | End a monitoring task |
+| 9 | Send ground robots to investigate POIs |
+| 10 | End an investigation |
+| 11 | Deploy a robot |
+| 12 | Store a robot |
 | 0 | Exit |
 
-Option 1 also shows which monitoring task each drone serves.
+Option 1 also shows which monitoring task each drone serves and which building each ground robot is assigned to.
 
-**Formation sweep (option 5).** First choose the area. Mission Control then estimates the charge each drone needs for the sweep, for every possible number of drones, and shows a table (example values):
+**Formation sweep (option 4).** First choose the area. Mission Control then estimates the charge each drone needs for the sweep, for every possible number of drones, and shows a table (example values):
 
 ```text
  Drones | Charge needed | Eligible | Ineligible (charge)
@@ -191,11 +201,15 @@ Then enter the number of drones. Pressing Enter takes the largest number that ha
 
 **Deployment.** Drones for every mission go through one deployment queue, which runs in the background so the menu and the monitoring tasks keep running. A drone is deployed at least 5 s after the previous one, once that one is confirmed, and only when no deployed drone (whatever its task, including one landing there) is within `pad_clearance` of the deployment point, or after `pad_clear_timeout`. Each drone gets its task as soon as it is deployed. Drones that are already deployed get their task straight away. A sweep's early drones wait at their start for the others, so this keeps a new drone from appearing inside one still at the deployment point.
 
-**Monitoring (option 7).** First choose the area. Mission Control shows the same kind of table as for a sweep: per number of drones, the charge a drone needs (flying to the farthest station and back above the roofs, times `energy_margin`, plus `battery_reserve`, plus `min_monitor_time` of hovering) and how many drones have it. Then enter the number of drones (Enter = the largest possible). Mission Control creates *Monitoring task <n>*, splits the area into that many stations and keeps them covered from then on. See [Monitoring](#monitoring). Several monitoring tasks can run at once; they never share a drone.
+**Monitoring (option 6).** First choose the area. Mission Control shows the same kind of table as for a sweep: per number of drones, the charge a drone needs (flying to the farthest station and back above the roofs, times `energy_margin`, plus `battery_reserve`, plus `min_monitor_time` of hovering) and how many drones have it. Then enter the number of drones (Enter = the largest possible). Mission Control creates *Monitoring task <n>*, splits the area into that many stations and keeps them covered from then on. See [Monitoring](#monitoring). Several monitoring tasks can run at once; they never share a drone.
 
-**Modify a monitoring task (option 9).** Lists the monitoring tasks with their area, stations and drones (with charge), then shows the charge table for the chosen task's area. The task's own drones count as eligible. Enter the new number of drones; 0 ends the task.
+**Modify a monitoring task (option 7).** Lists the monitoring tasks with their area, stations and drones (with charge), then shows the charge table for the chosen task's area. The task's own drones count as eligible. Enter the new number of drones; 0 ends the task.
 
-**End a monitoring task (option 10).** Lists the monitoring tasks, asks for one and a confirmation (y/N). All its drones fly home and are stored, and its drones still waiting for deployment are taken out of the queue.
+**End a monitoring task (option 8).** Lists the monitoring tasks, asks for one and a confirmation (y/N). All its drones fly home and are stored, and its drones still waiting for deployment are taken out of the queue.
+
+**Investigate POIs (option 9).** Lists the POIs that are not cleared yet. Choose one (`2`), several (`1,3,5`) or `all`, then the total number of ground robots (Enter = the largest possible: the robots with enough charge for at least one of the buildings, at most one per open side of each building). Mission Control divides the robots over the buildings. Choosing a single building that is already in progress adds robots to it. See [Investigation](#investigation).
+
+**End an investigation (option 10).** Lists the investigations, asks for one and a confirmation (y/N). All its robots drive home. The work done in buildings that are not cleared is kept for the next time.
 
 ## Drone Behavior
 
@@ -257,7 +271,7 @@ The same navigation is used for exploration and returning to base. Monitors fly 
 
 | Layer | Altitude | Used by |
 |---|---|---|
-| Sweep layer | `cruise_altitude` (1.3 m) | Formation sweeps and single waypoints (option 2), below the roofs so the side sensors see the buildings, and low enough for the downward sensor to see ground obstacles |
+| Sweep layer | `cruise_altitude` (1.3 m) | Formation sweeps and single waypoints (option 5), below the roofs so the side sensors see the buildings, and low enough for the downward sensor to see ground obstacles |
 | Station layer | `station_altitude` (0.9 m) | Monitors, only while on their station (an intersection) |
 | Above the roofs | `escape_altitude` (2.6 m) | Hops, and monitors travelling to and from their station |
 
@@ -289,6 +303,44 @@ A monitoring task keeps drones hovering over an area for as long as it runs. Mis
 - **Changing the number of drones.** The stations are recomputed for the same area. With fewer stations, the drones with the least charge fly home first. The remaining drones are matched to the new stations, closest first, and those that need to move fly there above the roofs. New stations get drones from the available ones.
 - **Ending.** Every drone of the task flies home, and drones still waiting for deployment are taken out of the queue.
 
+## Ground Robots
+
+Ground robots clear the POIs the drones find. They have the same states and the same lifecycle as the drones (stored, deployed, task, home, charging, stored), and their own deployment point and deployment queue.
+
+### Investigation
+
+1. A deployed robot gets the building and all obstacles known so far. It picks the closest side of the building it can reach and that no other robot has taken.
+2. It drives to the middle of that street, turns to the wall and goes inside: the model disappears from the simulation, so the street is free for others.
+3. Inside, it reports its work time, in simulation time, twice per second. A building is cleared once the work of all robots that were inside adds up to its clear time (`clear_time_range` in `building_config.yaml`). Two robots inside therefore need half the time. Each starts when it arrives.
+4. The robots report the civilians found, appear again where they disappeared once the street is free, and drive straight to their next building, or home.
+
+**Dividing the load.** Every chosen building gets one robot first. Robots left over join the building with the longest estimated finish time (drive there + clear time). With more buildings than robots, the remaining buildings wait, and a robot that is done gets the one it can reach soonest, if it has the charge for it.
+
+**Charge.** A robot is sent to a building only if its charge covers the route there and home (× `route_margin`), clearing the building alone, and the reserve. One that runs low anyway reports `FAILED` and drives home. Its work counts, and Mission Control sends another robot once one is eligible. If there is none, it prints one notice and the building waits. A building no robot can reach, or where robots fail three times in a row, is skipped with a notice.
+
+### Driving
+
+- **Routes.** A\* along the roads, from intersection to intersection, around all known obstacles. The route is planned again at every intersection. The robot turns on the spot at an intersection and drives along the centre of the street.
+- **Obstacles.** Ground obstacles block a street completely. A robot that sees a new one with its front sensor reports it once, returns to the last intersection if it has already left it, and plans again. Mission Control passes every newly detected obstacle on to all ground robots.
+- **Right of way.** A street fits one robot, so each street and intersection is used by one robot at a time. Robots publish what they hold, what they want and the route they still have ahead, and settle it among themselves: a robot enters only what no other holds, and the lower number goes first if two ask at once. If two meet head-on, the one with the higher number drives aside to an intersection the other doesn't need and waits until it has passed. A robot that waits longer than `claim_timeout` for any other reason plans around the occupied street.
+- **Stuck.** A robot that is commanded to move but doesn't for `stuck_time` reverses and tries again. After three tries it reports `FAILED` and tries to get home.
+
+The robots move by their wheels in the physics simulation. They drive on the generated ground, the only solid part of the map: roads, buildings and obstacles are seen by sensors but don't stop a robot. Their pose is read back every step, so wheel slip is corrected along the way.
+
+### The Ground Robot Model
+
+`coppelia/model/ground_robot.ttm` needs:
+
+- Four wheel joints in velocity mode: `front_left_wheel`, `front_right_wheel`, `back_right_wheel` and `back_left_wheel`, each with the wheel's shape below it. The joints may point either way along the axle: the script measures which direction drives forward.
+- A proximity sensor `prox_front` at the front, centred and level, 0.2–0.3 m above the road, with a narrow volume (about 20°) and a range of about 0.8 m.
+- The script stub at a place where `../front_left_wheel` finds the joint.
+- An upright model frame. The heading, turning centre, track, wheel radius and wheel directions are measured from the wheels at start.
+- At most 0.45 m from the turning centre to its farthest corner. That is the free space at an intersection; the script prints a warning if the model is larger.
+
+The base needs a dummy `GroundDeploymentPoint` next to `DeploymentPoint`, over a road intersection at least one block from the drones' one, with its x axis along a road. The base scales the robots to `GROUND_ROBOT_SCALE` (75 %, top of `coppelia/base.py`) when it loads them, including the range of `prox_front`; the model file keeps its size. The limits above apply to the scaled robot.
+
+The deployment point can be above the road (0.5 m, for example): the robot drops onto the road and starts driving once it has settled. Only its x and y count for the way home.
+
 ## Communication
 
 Messages are Python dataclasses serialized as JSON and exchanged through the broker. Subscribers can use wildcard topics (`drone_*.status`). See [`src/dcs_world/communication/README.md`](src/dcs_world/communication/README.md) for details of the messaging layer.
@@ -308,12 +360,19 @@ Messages are Python dataclasses serialized as JSON and exchanged through the bro
 | `<drone>.poi` | drone → Mission Control | `POIMessage` |
 | `<drone>.obstacle` | drone → Mission Control | `ObstacleMessage` |
 | `<drone>.return.completed` | drone → Mission Control | `RobotReturnCompletedMessage` |
+| `<ground robot>.reset_pose`, `.activate`, `.deactivate`, `.status`, `.obstacle`, `.return.completed` | as for drones | as for drones |
+| `<ground robot>.investigate.request` / `.response` | Mission Control ↔ ground robot | `InvestigationTaskMessage` / `InvestigationResponseMessage` |
+| `<ground robot>.investigate.progress` | ground robot → Mission Control | `InvestigationProgressMessage` |
+| `<ground robot>.investigate.finish` | Mission Control → ground robot | `InvestigationFinishMessage`, with the next building if there is one. Repeated until the robot answers `COMPLETED` |
+| `<ground robot>.civilians` | ground robot → Mission Control | `CivilianMessage` |
+| `ground.obstacles` | Mission Control → ground robots | `KnownObstaclesMessage` |
+| `ground.state.<ground robot>` | ground robot → other ground robots | `GroundRobotStateMessage` |
 
-Drones send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. The status includes the drone's base location, which Mission Control uses for the charge estimate. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Each detected ground obstacle is also reported once per drone.
+Robots send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. The status includes the drone's base location, which Mission Control uses for the charge estimate. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Each detected ground obstacle is also reported once per drone.
 
-Buildings and ground obstacles are identified by their map IDs (`building_<n>`, `obstacle_<n>`), which are also their object names in the scene. Mission Control generates the same map from the same configuration and looks the IDs up there. It keeps the detected obstacles for planning ground robot routes with the A* `PathPlanner`, which treats an obstacle within 0.3 m of a road segment as blocking it.
+Buildings and ground obstacles are identified by their map IDs (`building_<n>`, `obstacle_<n>`), which are also their object names in the scene. Mission Control generates the same map from the same configuration and looks the IDs up there. Ground robots plan their routes around the detected obstacles with the A* `PathPlanner`, which treats an obstacle within 0.3 m of a road segment as blocking it.
 
-Drone publishers never use the blocking subscription handshake, so a missing subscriber cannot stall the simulation.
+Robot publishers never use the blocking subscription handshake, so a missing subscriber cannot stall the simulation.
 
 ## Configuration
 
@@ -324,13 +383,14 @@ All configuration files are in `config/`. Values not set in a file fall back to 
 | `map_config.yaml` | `Map` (CoppeliaSim and Mission Control) | `seed`, grid `rows`/`cols`/`spacing`, building and obstacle probabilities, visual dimensions |
 | `building_config.yaml` | `Building` | Probability that a building is a POI, civilian count range, clear time range, collapse probability |
 | `drone_config.yaml` | `Drone` | `max_speed`, battery consumption per meter and per second hovering (`charge_use_rate_per_second_idling`), `battery_reserve`, `return_safety_factor`, `battery_charge_rate` |
+| `ground_robot_config.yaml` | `GroundRobot`, Mission Control | `max_speed`, `max_turn_rate`, `turn_gain` (makes up for wheel slip when turning), battery, `route_margin` of the estimates, `claim_timeout`, `stuck_time`, `pad_clearance` |
 | `nav_controller_config.yaml` | `NavigationController`, Mission Control | Speed limits, controller gains, goal tolerances, obstacle influence distance and repulsion gain, hop over obstacles (altitude, stuck detection, timeout), altitude layers (`cruise_altitude`, `station_altitude`), vertical guards (`below_clearance`, `climb_wait_timeout`) |
 | `monitoring_config.yaml` | `Drone`, Mission Control | `min_monitor_time` (eligibility), relief timing (`relief_factor`, `relief_margin`, `deploy_overhead`), `leave_offset`, `station_wait_timeout` |
 | `formation_config.yaml` | `FormationSweep`, Mission Control | `peer_timeout`, `assembly_timeout`, `state_period`, speed matching (`speed_gain`, `min_speed_scale`), deployment of every mission (`pad_clearance`, `pad_clear_timeout`), `energy_margin` of the charge estimates |
 
 Changing `map_config.yaml` changes the map in both CoppeliaSim and Mission Control. Restart both after editing it.
 
-Constants specific to the simulation, such as the number of drones (`NUM_DRONES` in `coppelia/base.py`) and the sensing and status rates (top of `coppelia/drone.py`), are defined at the top of the scripts.
+Constants specific to the simulation, such as the number of robots (`NUM_DRONES` and `NUM_GROUND_ROBOTS` in `coppelia/base.py`) and the sensing and status rates (top of `coppelia/drone.py` and `coppelia/ground_robot.py`), are defined at the top of the scripts.
 
 ## Development
 
@@ -357,8 +417,11 @@ Project files:
 - The drone can still be trapped, for example in a dead end or by another drone blocking a 1 m street. The hop handles these cases.
 - Hop intersections come from the map grid in `map_config.yaml`. They are assumed clear, which holds for generated maps but not for arbitrary obstacles.
 - Obstacle points are measured from the physical quadcopter in the scene, while navigation uses the drone's simulated pose. At the current speeds the difference between the two is small.
-- Ground robots exist as a model only and are not yet simulated.
-- The A* `PathPlanner` is implemented but not yet used for navigation. Drones fly straight to their waypoints.
+- Ground robots follow the road network only. One that is blocked on every side waits and tries again; it has no equivalent of the drone's hop.
+- A ground robot that stops for good in a street (for example a crashed script) keeps that street occupied for the others.
+- A ground robot that was deployed by hand and has no task occupies the deployment point: no other ground robot is deployed until it gets a task or is stored.
+- If the robot that finishes a building's work leaves it in the same moment because of low battery, the building is cleared but its civilians are not reported.
+- Drones don't use the A* `PathPlanner`; they fly straight to their waypoints.
 - In a formation sweep, the rest of a dropped member's current row is not swept. A member that is dropped by the others while the strip is changing can, rarely, end up with a different split from the rest.
 - A formation sweep flies along the rows, so vertical road segments are only flown over on the edge streets, and ground obstacles on the other vertical segments are not detected.
 - The flight home after a sweep is a straight line to the base through the buildings, so it is where most hops happen. Drones heading home at the same time can pass close to each other, especially while hopping.

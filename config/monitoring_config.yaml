@@ -1,4 +1,4 @@
-# Persistent monitoring (menu options 7, 9 and 10).
+# Persistent monitoring (menu options 6, 7 and 8).
 # See src/dcs_world/system/monitoring.py and Drone._execute_monitoring.
 
 # A drone is only sent to a station if its charge covers the round trip

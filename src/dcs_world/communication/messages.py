@@ -125,6 +125,97 @@ class FormationStateMessage:
     active: list[str]
 
 # * ============================================================
+# * INVESTIGATION MESSAGES (GROUND ROBOTS)
+# * ============================================================
+
+@dataclass
+class InvestigationTaskMessage:
+    """Ask a ground robot to clear a building (<robot>.investigate.request).
+
+    obstacles lists the map IDs of all obstacles known to Mission Control.
+    """
+
+    task_id: str
+    building_id: str
+    obstacles: list[str]
+
+
+class InvestigationResponseStatus(Enum):
+    ACCEPTED = auto()
+    REJECTED = auto()
+    COMPLETED = auto()
+    FAILED = auto()
+
+
+@dataclass
+class InvestigationResponseMessage:
+    """Answer to an investigation task (<robot>.investigate.response).
+
+    unreachable is set when the robot found no free side of the building it
+    can drive to, so sending another robot now would not help.
+    """
+
+    task_id: str
+    id: str
+    status: InvestigationResponseStatus
+    reason: str = ""
+    unreachable: bool = False
+
+
+@dataclass
+class InvestigationProgressMessage:
+    """Clearing work a robot has done (<robot>.investigate.progress).
+
+    work is the total time (s, simulation time) spent inside for this task,
+    so a lost message is made up for by the next one.
+    """
+
+    task_id: str
+    id: str
+    work: float
+
+
+@dataclass
+class InvestigationFinishMessage:
+    """The building is cleared or the robot is no longer needed there.
+
+    Sent on <robot>.investigate.finish, and repeated until the robot answers
+    COMPLETED. With next_task the robot drives straight to that building,
+    otherwise it drives home. cleared is False when the investigation was
+    ended early.
+    """
+
+    task_id: str
+    id: str
+    cleared: bool = True
+    next_task: InvestigationTaskMessage | None = None
+
+
+@dataclass
+class KnownObstaclesMessage:
+    """All obstacle IDs known to Mission Control (ground.obstacles)."""
+
+    obstacles: list[str]
+
+
+@dataclass
+class GroundRobotStateMessage:
+    """What a ground robot shares with the others (ground.state.<robot>).
+
+    Streets and intersections fit one robot. held lists the ones it
+    occupies, want the ones it is asking for (see RoadNavigator), route the
+    ones it still has to pass. site is the side of a building it is heading
+    for or at, "" if none.
+    """
+
+    id: str
+    held: list[str]
+    want: list[str]
+    route: list[str]
+    site: str = ""
+    at_site: bool = False
+
+# * ============================================================
 # * ROBOT MANAGEMENT MESSAGES
 # * ============================================================
 

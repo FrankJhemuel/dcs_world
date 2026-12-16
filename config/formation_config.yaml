@@ -1,4 +1,4 @@
-# Formation sweep (menu option 5). See src/dcs_world/robot/formation/.
+# Formation sweep (menu option 4). See src/dcs_world/robot/formation/.
 
 # A peer not heard from for this long (s) is dropped from the formation.
 peer_timeout: 5.0
