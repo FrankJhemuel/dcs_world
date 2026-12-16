@@ -188,6 +188,9 @@ class GroundRobot(Robot):
             route=navigator.route_ahead,
             site=navigator.site.id if navigator.site is not None else "",
             at_site=navigator.at_site,
+            urgent=navigator.traffic.urgent,
+            clearing=navigator.traffic.clearing,
+            push=list(navigator.traffic.push),
         )
 
     # * ========================================================

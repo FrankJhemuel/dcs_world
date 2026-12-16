@@ -12,6 +12,9 @@ they always use the obstacles known by then.
   again.
 - Two robots head-on: the one with the higher number steps aside to an
   intersection the other doesn't need, and waits there until it has passed.
+- A jam (waiting for JAM_TIMEOUTS x claim_timeout, or no closer to the goal
+  for STALL_TIME): one robot goes first, and the others clear its route. A
+  robot that can't get off it has the robots in its way move up.
 - Any other road a robot holds for longer than claim_timeout: plan around it.
 - At a building the robot drives to the middle of the street and turns to
   the wall. The owner then hides it (hide()) and later calls leave().
@@ -24,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum, auto
 
+from dcs_world.communication.messages import GroundRobotStateMessage
 from dcs_world.geometry import Pose, Position, Twist
 from dcs_world.robot.ground_robot_config import GroundRobotConfig
 
@@ -91,6 +95,10 @@ class RoadNavigator:
     MAX_STUCK = 3
     RETRY_PERIOD = 5.0          # s between tries when there is no route
     MAX_YIELD = 60.0            # s a robot that stepped aside waits at most
+    # A jam: waiting this many claim_timeouts for a road, or this long (s)
+    # without getting closer to the goal (stepping aside again and again).
+    JAM_TIMEOUTS = 3.0
+    STALL_TIME = 90.0
 
     def __init__(self, robot_id: str, roads: RoadMap,
                  config: GroundRobotConfig):
@@ -122,6 +130,8 @@ class RoadNavigator:
         self._blocked_since: float | None = None
         self._leave_end: Position | None = None
         self._stuck_count = 0
+        # The closest it has been to the goal (m), and when.
+        self._closest: tuple[float, float] | None = None
         self._reset_stuck()
 
     # * ========================================================
@@ -131,6 +141,7 @@ class RoadNavigator:
     def place(self, pose: Pose) -> None:
         """Start from the deployment point (the nearest intersection)."""
 
+        self._end_claim()
         self.node = self.roads.nearest_node(pose.x, pose.y)
         self.traffic.hold_only({node_key(self.node)})
         self.goal = self.site = self._leg = self.failure = None
@@ -151,6 +162,7 @@ class RoadNavigator:
     def clear(self) -> None:
         """Stored: no goal, and nothing held."""
 
+        self._end_claim()
         self.goal = self.site = self._leg = self.failure = None
         self._retreat = []
         self._yield_to = None
@@ -165,7 +177,15 @@ class RoadNavigator:
     def go_to_node(self, node: Position) -> None:
         self._set_goal(node)
 
+    def _end_claim(self) -> None:
+        """A new start: this robot doesn't go first any more."""
+
+        self.traffic.urgent = 0
+        self.traffic.push = []
+        self._closest = None
+
     def _set_goal(self, goal: Position | str) -> None:
+        self._end_claim()
         self.goal = goal
         self.failure = None
         self._stuck_count = 0
@@ -193,6 +213,7 @@ class RoadNavigator:
         """The robot has gone into the building: the street is free."""
 
         self.hidden = True
+        self._end_claim()
         self.traffic.hold_only(set())
 
     @property
@@ -245,6 +266,12 @@ class RoadNavigator:
     def step(self, pose: Pose, dt: float,
              front: FrontHit | None = None) -> Twist:
         self.now += dt
+        self.traffic.now = self.now
+        self.traffic.clearing = (
+            bool(self._retreat) and self.traffic.first() is not None
+        )
+        if self.mode != _Mode.AT_NODE:
+            self.traffic.push = []
 
         if front is not None and not self.hidden:
             self._look(front)
@@ -286,6 +313,15 @@ class RoadNavigator:
             return
 
         if self.arrived:
+            self._end_claim()
+            return
+
+        self._check_progress()
+        first = self.traffic.first()
+
+        if first is None:
+            self.traffic.push = []
+        elif not self._make_room(first):
             return
 
         if self._retreat:
@@ -303,8 +339,14 @@ class RoadNavigator:
         leg = self._next_leg()
 
         if leg is not None:
-            self._start_leg(leg)
+            # Stay off the route of the robot that goes first.
+            if first is None or not (
+                self._resources(leg).intersection(first.route)
+            ):
+                self._start_leg(leg)
             return
+
+        self.traffic.urgent = 0
 
         if isinstance(self.goal, str):
             # Sides taken by robots may come free, but then those robots are
@@ -372,6 +414,10 @@ class RoadNavigator:
     def route_ahead(self) -> list[str]:
         """Roads and intersections this robot still has to pass."""
 
+        # Between two roads: the others must stay off the route meanwhile.
+        if self.traffic.urgent and self._leg is None and not self.hidden:
+            return list(self._route)
+
         if self.hidden or self._leg is None or self.mode not in (
             _Mode.TURN, _Mode.DRIVE
         ):
@@ -388,13 +434,17 @@ class RoadNavigator:
         self._look_since = None
         self._set_mode(_Mode.TURN)
 
-    def _leg_resources(self) -> set[str]:
+    @staticmethod
+    def _resources(leg: _Leg) -> set[str]:
         resources = set()
-        if self._leg.road is not None:
-            resources.add(road_key(*self._leg.road))
-        if self._leg.end_node is not None:
-            resources.add(node_key(self._leg.end_node))
+        if leg.road is not None:
+            resources.add(road_key(*leg.road))
+        if leg.end_node is not None:
+            resources.add(node_key(leg.end_node))
         return resources
+
+    def _leg_resources(self) -> set[str]:
+        return self._resources(self._leg)
 
     def _leaving(self) -> bool:
         """Whether the current leg starts at a site."""
@@ -408,8 +458,24 @@ class RoadNavigator:
 
         waited = self.traffic.waiting(self.now)
         here = node_key(self.node)
+        first = self.traffic.first()
 
-        if waited < self.traffic.SETTLE:
+        if first is not None and not self._retreat and (
+            here in first.route
+            or self._leg_resources().intersection(first.route)
+            or self.traffic.pushed_by(here)
+        ):
+            self._give_up_leg()     # make room, or wait off its route
+            return
+
+        if self.traffic.is_first or waited < self.traffic.SETTLE:
+            return
+
+        if (
+            first is None and not self._retreat
+            and waited > self.JAM_TIMEOUTS * self.config.claim_timeout
+        ):
+            self.traffic.urgent = 1
             return
 
         if self._retreat:
@@ -441,6 +507,108 @@ class RoadNavigator:
         if leg is not None:
             self._start_leg(leg)
 
+    # ------------------------------------------------------
+    # JAMS
+    # ------------------------------------------------------
+
+    def _check_progress(self) -> None:
+        """Ask to go first after STALL_TIME without getting closer."""
+
+        if isinstance(self.goal, str):
+            left = self.roads.distance_to_building(self.node, self.goal)
+        else:
+            left = self.roads.length(self.node, self.goal)
+
+        if left is None:
+            return
+
+        if self._closest is None or left < self._closest[0] - 0.1:
+            self._closest = (left, self.now)
+        elif self.traffic.first() is not None:
+            # Waiting for the robot that goes first doesn't count.
+            self._closest = (self._closest[0], self.now)
+        elif self.now - self._closest[1] > self.STALL_TIME:
+            self.traffic.urgent = max(1, self.traffic.urgent)
+
+    def _make_room(self, first: GroundRobotStateMessage) -> bool:
+        """Get off the route of the robot that goes first, or move up for one
+        that can't. False if this robot has to wait here for now."""
+
+        self._yield_to = None
+        self._retreat = []
+        self.traffic.push = []
+
+        here = node_key(self.node)
+        occupied = self.traffic.occupied()
+        keep_clear = set(first.route)
+        push = self.traffic.pushed_by(here)
+
+        if push:
+            up = push[push.index(here) + 1]
+
+            for neighbour in self._open_neighbors(self.node):
+                if node_key(neighbour) == up:
+                    if occupied & {up, road_key(self.node, neighbour)}:
+                        return False    # that robot moves up first
+                    self._retreat = [neighbour]
+                    return True
+
+            # An obstacle only this robot knows of: find another way.
+            keep_clear.update(push)
+
+        if here not in keep_clear:
+            return True
+
+        self._route = []
+        path = self._way_out(keep_clear, occupied, occupied)
+
+        if path is not None:
+            self._retreat = path[1:]
+            return True
+
+        path = self._way_out(keep_clear, occupied, set(first.held))
+
+        if path is not None:
+            self.traffic.push = [node_key(node) for node in path]
+            return False
+
+        # The only way out is past the first robot: it has to make room.
+        self.traffic.urgent = first.urgent + 1
+        return True
+
+    def _open_neighbors(self, node: Position) -> list[Position]:
+        return [
+            neighbour
+            for neighbour in self.roads.map.road_network.get_neighbors(node)
+            if not self.roads.is_blocked(node, neighbour)
+        ]
+
+    def _way_out(self, keep_clear: set[str], occupied: set[str],
+                 closed: set[str]) -> list[Position] | None:
+        """Way to the nearest free intersection outside keep_clear, without
+        using anything that is closed."""
+
+        found = {node_key(self.node): [self.node]}
+        queue = deque([self.node])
+
+        while queue:
+            node = queue.popleft()
+            path = found[node_key(node)]
+
+            if node_key(node) not in keep_clear | occupied:
+                return path
+
+            for neighbour in self._open_neighbors(node):
+                key = node_key(neighbour)
+
+                if key not in found and not (
+                    closed & {key, road_key(node, neighbour)}
+                ):
+                    found[key] = path + [neighbour]
+                    queue.append(neighbour)
+
+        return None
+
     def _step_aside(self, peer_id: str) -> bool:
         """Drive to the nearest intersection the other robot does not need,
         and wait there until it has passed."""
@@ -458,7 +626,7 @@ class RoadNavigator:
                     peer_id, node_key(self.node), self.now + self.MAX_YIELD
                 )
                 self._retreat = path[1:]
-                self._set_mode(_Mode.AT_NODE)
+                self._give_up_leg()
                 return True
 
             for neighbour in self.roads.map.road_network.get_neighbors(node):

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Literal
 import time
@@ -213,6 +213,11 @@ class GroundRobotStateMessage:
     occupies, want the ones it is asking for (see RoadNavigator), route the
     ones it still has to pass. site is the side of a building it is heading
     for or at, "" if none.
+
+    In a jam one robot goes first (see RoadTraffic): urgent is above 0 for a
+    robot that claims this, and the highest counts. clearing is set while a
+    robot makes room for it. push is the way, from its own intersection to a
+    free one, that a robot needs to make room; robots on it move up.
     """
 
     id: str
@@ -221,6 +226,9 @@ class GroundRobotStateMessage:
     route: list[str]
     site: str = ""
     at_site: bool = False
+    urgent: int = 0
+    clearing: bool = False
+    push: list[str] = field(default_factory=list)
 
 # * ============================================================
 # * ROBOT MANAGEMENT MESSAGES

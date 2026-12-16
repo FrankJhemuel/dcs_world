@@ -10,19 +10,24 @@ wheel slip, contacts tested every step), on the config map. Covers:
   although it is higher than the road;
 - low battery on the way and inside, storing while inside, an unreachable
   building, a robot that can't move;
-- three robots at once for a long time, also with strong wheel slip: no
-  contact, no street shared, nobody waits forever (--full: more seeds);
+- jams at the base: one robot goes first and the others clear its way; a road
+  claimed by two robots at once;
+- three and five robots at once for a long time, also with strong wheel slip:
+  no contact, no street shared, nobody waits forever (--full: more seeds,
+  also four and six robots);
 - investigations with Mission Control's model, the DeploymentQueue and the
   InvestigationManager (broker and base faked): shared clearing time, fewer,
   equal and more robots than buildings, replacement, ending early.
 """
 
+import itertools
 import math
 import random
 import sys
 import types
 
 from dcs_world.communication.messages import (
+    GroundRobotStateMessage,
     InvestigationFinishMessage,
     InvestigationResponseStatus,
     InvestigationTaskMessage,
@@ -30,7 +35,12 @@ from dcs_world.communication.messages import (
 )
 from dcs_world.geometry import Pose, Position, Twist
 from dcs_world.robot.formation import FormationConfig
+from dcs_world.robot.ground_robot import GroundRobot
+from dcs_world.robot.ground_robot_config import GroundRobotConfig
 from dcs_world.robot.navigation.diff_drive import wheel_speeds
+from dcs_world.robot.navigation.road_map import RoadMap
+from dcs_world.robot.navigation.road_navigator import RoadNavigator
+from dcs_world.robot.navigation.road_traffic import RoadTraffic
 from dcs_world.robot.utils import DeploymentState, RobotStatus
 from dcs_world.system import MissionControl
 from dcs_world.system.deployment_queue import DeploymentQueue
@@ -177,14 +187,113 @@ sim.frozen.clear()
 check("drives home once it can move again", run_until(sim, lambda: robot.return_completed))
 
 # ------------------------------------------------------------------
-print("--- three robots, random buildings")
+print("--- jams and claims")
 
 
-def traffic_run(seed, slip, duration, buildings):
-    """Keep three robots busy. Returns (sim, buildings visited, longest trip)."""
+class Streets:
+    """Navigators alone, moving exactly as told. A robot that arrives is gone,
+    like one that is stored or inside a building."""
+
+    def __init__(self, **robots):   # number -> (start, goal)
+        self.t, self.mail, self.shared, self.arrived = 0.0, [], set(), []
+        self.navigators, self.poses = {}, {}
+        for name, (start, goal) in robots.items():
+            robot_id = f"ground_robot_{name[1:]}"
+            roads = RoadMap(world)
+            for obstacle in all_obstacles:
+                roads.add_obstacle(obstacle)
+            navigator = RoadNavigator(robot_id, roads, GroundRobotConfig())
+            self.poses[robot_id] = Pose.from_coordinates(*start, 0.0, 0.0)
+            navigator.place(self.poses[robot_id])
+            if isinstance(goal, str):
+                navigator.go_to_building(goal)
+            else:
+                navigator.go_to_node(roads.nearest_node(*goal))
+            self.navigators[robot_id] = navigator
+
+    def step(self):
+        self.t += DT
+        for msg in self.mail:
+            for navigator in self.navigators.values():
+                navigator.traffic.on_peer(msg)
+        self.mail = []
+        for robot_id, navigator in self.navigators.items():
+            pose = self.poses[robot_id]
+            velocity = navigator.step(pose, DT)
+            pose.yaw += velocity.angular.z * DT
+            pose.x += velocity.linear.x * math.cos(pose.yaw) * DT
+            pose.y += velocity.linear.x * math.sin(pose.yaw) * DT
+            if navigator.arrived and robot_id not in self.arrived:
+                self.arrived.append(robot_id)
+                navigator.clear()
+        if round(self.t / DT) % 4 == 0:
+            self.mail = [
+                GroundRobot.traffic_state(types.SimpleNamespace(id=i, navigator=v))
+                for i, v in self.navigators.items()]
+        for a, b in itertools.combinations(self.navigators.values(), 2):
+            self.shared |= a.traffic.held & b.traffic.held
+
+    def run(self, limit=600.0):
+        while self.t < limit and len(self.arrived) < len(self.navigators):
+            self.step()
+        return len(self.arrived) == len(self.navigators)
+
+
+BASE = (0.0, 0.0)
+OUT = "building_3"      # its way out of the base: (0, 2), (2, 2), (2, 4)
+for label, robots in (
+    ("leaving the base against a queue of three",
+     dict(r4=(BASE, OUT), r1=((0, 2), BASE), r2=((2, 2), BASE), r3=((2, 4), BASE))),
+    ("the same, the side street is taken: its robot moves up",
+     dict(r5=(BASE, OUT), r1=((0, 2), BASE), r2=((2, 2), BASE), r3=((2, 4), BASE), r4=((0, 4), BASE))),
+    ("the same, the robot leaving has the lowest number",
+     dict(r1=(BASE, OUT), r2=((0, 2), BASE), r3=((2, 2), BASE), r4=((2, 4), BASE), r5=((0, 4), BASE))),
+):
+    streets = Streets(**robots)
+    done = streets.run()
+    check(f"{label}: all arrive", done, f"{streets.t:.0f} s, arrived {streets.arrived}")
+    check(f"{label}: nothing held twice", not streets.shared, streets.shared)
+
+
+def state(robot_id, **values):
+    return GroundRobotStateMessage(**{"id": robot_id, "held": [], "want": [], "route": []} | values)
+
+
+traffic = RoadTraffic("ground_robot_2")
+traffic.on_peer(state("ground_robot_3", urgent=1, route=["a"]))
+traffic.on_peer(state("ground_robot_4", urgent=2, route=["b"]))
+check("the most urgent robot goes first, its route is taken",
+      traffic.first().id == "ground_robot_4" and traffic.taken() == {"b"})
+traffic.now = RoadTraffic.SILENT + 0.1
+check("a silent robot no longer goes first", traffic.first() is None and not traffic.taken())
+
+# Both ask and get the road before they hear of each other.
+pair = [RoadTraffic("ground_robot_1"), RoadTraffic("ground_robot_2")]
+now, used, both_held = 0.0, [], False
+while now < 10.0 and not used:
+    now += DT
+    for traffic in pair:
+        traffic.now = now
+        if traffic.request({"road"}, now):
+            used.append(traffic.id)
+    both_held |= all(t.held for t in pair)
+    if now > RoadTraffic.SETTLE + 0.2 and round(now / DT) % 4 == 0:
+        messages = [state(t.id, held=sorted(t.held), want=sorted(t.want)) for t in pair]
+        for traffic in pair:
+            for msg in messages:
+                traffic.on_peer(msg)
+check("a road claimed by two at once: exactly one uses it",
+      both_held and len(used) == 1 and not (pair[0].held & pair[1].held), used)
+
+# ------------------------------------------------------------------
+print("--- several robots, random buildings")
+
+
+def traffic_run(seed, slip, duration, buildings, n=3):
+    """Keep n robots busy. Returns (sim, buildings visited, longest trip)."""
     rng = random.Random(seed)
     sim = GroundSim(world, slip=slip, seed=seed)
-    for k in (1, 2, 3):
+    for k in range(1, n + 1):
         sim.add(f"ground_robot_{k}", deploy=False)
     since = dict.fromkeys(sim.robots, 0.0)
     inside = {}
@@ -219,21 +328,30 @@ def traffic_run(seed, slip, duration, buildings):
                         sim.contacts.append(f"{robot_id} failed: {msg.reason}")
             longest = max(longest, sim.t - since[robot_id])
         sim.step()
+        while sim.reported:   # ground.obstacles
+            _, obstacle = sim.reported.pop()
+            for robot in sim.robots.values():
+                robot.add_known_obstacles([obstacle])
     return sim, visited, longest
 
 
 # Close to the base the robots meet far more often.
 near = sorted(pois, key=lambda b: b.position.x + b.position.y)[:6]
-for seed in range(20 if FULL else 4):
+# 5 robots is the fleet of base.py. Before robots cleared the way for one that
+# goes first, they jammed on nearly every seed.
+RUNS = [(3, seed) for seed in range(20 if FULL else 4)] + [(5, seed) for seed in range(8 if FULL else 4)]
+if FULL:
+    RUNS += [(n, seed) for n in (4, 6) for seed in range(4)]
+for n, seed in RUNS:
     slip = (0.9, 0.6)[seed % 2]
     buildings = (near, pois)[seed // 2 % 2]
-    sim, visited, longest = traffic_run(seed, slip, 4000 if FULL else 1500, buildings)
-    label = f"seed {seed}, {'near' if buildings is near else 'all'} POIs, slip {slip}"
+    sim, visited, longest = traffic_run(seed, slip, 4000 if FULL else 1500, buildings, n)
+    label = f"{n} robots, seed {seed}, {'near' if buildings is near else 'all'} POIs, slip {slip}"
     check(f"{label}: no contact, no failure", not sim.contacts, sim.contacts[:3])
     check(f"{label}: nothing held but its place and the road ahead",
           sim.max_held <= 3, sim.max_held)
     check(f"{label}: no street shared", not sim.shared, sim.shared[:2])
-    check(f"{label}: nobody waits forever", longest < 900, f"{visited} visits, longest trip {longest:.0f} s")
+    check(f"{label}: nobody waits forever", longest < (900 if n <= 5 else 1500), f"{visited} visits, longest trip {longest:.0f} s")
 
 # ------------------------------------------------------------------
 print("--- investigations with Mission Control")
