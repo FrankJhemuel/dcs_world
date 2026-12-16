@@ -53,7 +53,7 @@ class NavigationControllerConfig:
 
     # Local-minimum escape (see Drone._navigate_to). The drone escapes
     # vertically only if it is really stuck:
-    escape_altitude: float = 2.6           # m, above the tallest building
+    escape_altitude: float = 2.5           # m, above the tallest building
     stuck_time: float = 3.0                # s barely moving -> stuck
     stuck_min_displacement: float = 0.1    # m of movement that counts as moving
     go_around_timeout: float = 40.0        # s going around without getting closer
@@ -62,12 +62,13 @@ class NavigationControllerConfig:
     # Altitude layers (roofs are at 2.0 m):
     # - cruise_altitude: formation sweeps and single waypoints. Below the
     #   building tops so the side proximity sensors see the buildings (POIs).
-    # - station_altitude: monitors hovering on their station. Below the sweep
-    #   layer, so sweep drones pass over them.
-    # Monitors travel to and from their station above the roofs
-    # (escape_altitude).
+    # - station_altitude: monitors hovering on their station, over an
+    #   intersection at roof height. Sweep drones pass under them.
+    # - escape_altitude: hops, and monitors travelling to and from their
+    #   station. 0.5 to 1.0 m above station_altitude: clear of the monitor
+    #   below, and within prox_below's reach of it.
     cruise_altitude: float = 1.3           # m
-    station_altitude: float = 0.9          # m
+    station_altitude: float = 2.0          # m
 
     # Vertical guards (see Drone._navigate_to): in normal navigation the drone
     # does not descend while something is closer than this below it.

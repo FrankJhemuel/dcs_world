@@ -1,8 +1,10 @@
+import logging
 import time
 import uuid
 import threading
 import queue
 
+from dcs_world.mission_log import LOG_COMMAND, setup_logging
 from dcs_world.system import MissionControl
 from dcs_world.system.model.civilian_model import CivilianModel
 from dcs_world.system.model.obstacle_model import ObstacleModel
@@ -14,6 +16,7 @@ from dcs_world.communication import Subscriber, Publisher
 
 from dcs_world.communication.messages import (
     CivilianMessage,
+    ClearedBuildingsMessage,
     InvestigationFinishMessage,
     InvestigationProgressMessage,
     InvestigationResponseMessage,
@@ -74,9 +77,17 @@ INVESTIGATION_PROGRESS_TOPIC = "ground_robot_*.investigate.progress"
 CIVILIANS_TOPIC = "ground_robot_*.civilians"
 KNOWN_OBSTACLES_TOPIC = "ground.obstacles"
 
+# Cleared buildings, for the map script in CoppeliaSim (it colors them).
+CLEARED_BUILDINGS_TOPIC = "map.cleared"
+CLEARED_PERIOD = 2.0  # s between repeats
+
 # * ============================================================
 # * GLOBAL VARIABLES
 # * ============================================================
+
+# The main loop and the callbacks use this instead of print: the terminal
+# belongs to the menu. See dcs_world.mission_log.
+logger = logging.getLogger("dcs_world.mission_control")
 
 mission_control = None
 
@@ -102,10 +113,27 @@ finish_publishers = {}
 
 command_queue = queue.Queue()
 
+# The cleared buildings last published, and when.
+cleared_sent: tuple[list[str], float] | None = None
+
 
 # * ============================================================
 # * CALLBACKS
 # * ============================================================
+
+def log_response(what: str, msg) -> None:
+    """Log a robot's or the base's response to a request."""
+
+    task_id = getattr(msg, "task_id", None)
+    failed = msg.status.name in ("FAILED", "REJECTED")
+
+    logger.log(
+        logging.WARNING if failed else logging.INFO,
+        f"[MissionControl] {what} response | "
+        + (f"Task: {task_id} | " if task_id else "")
+        + f"Robot: {msg.id} | Status: {msg.status.name}"
+        + (f" | Reason: {msg.reason}" if msg.reason else ""),
+    )
 
 # Robot callbacks
 
@@ -124,7 +152,7 @@ def on_robot_status(msg: RobotStatusMessage):
         elif robot.robot_type == "GroundRobot":
             mission_control.add_ground_robot(robot)
 
-        print(
+        logger.info(
             f"[MissionControl] Registered robot: {robot.id}"
         )
 
@@ -137,14 +165,7 @@ def on_robot_status(msg: RobotStatusMessage):
 def on_deployment_response(msg: RobotManagementResponseMessage):
     """Process deployment responses received from the base."""
 
-    print(
-        f"\n[MissionControl] Deployment response | "
-        f"Robot: {msg.id} | "
-        f"Status: {msg.status.name}"
-    )
-
-    if msg.reason:
-        print(f"[MissionControl] Reason: {msg.reason}")
+    log_response("Deployment", msg)
 
 # Storage callbacks
 
@@ -152,14 +173,7 @@ def on_deployment_response(msg: RobotManagementResponseMessage):
 def on_storage_response(msg: RobotManagementResponseMessage):
     """Process storage responses received from the base."""
 
-    print(
-        f"\n[MissionControl] Storage response | "
-        f"Robot: {msg.id} | "
-        f"Status: {msg.status.name}"
-    )
-
-    if msg.reason:
-        print(f"[MissionControl] Reason: {msg.reason}")
+    log_response("Storage", msg)
 
     if msg.status == RobotManagementStatus.SUCCEEDED:
 
@@ -170,7 +184,7 @@ def on_storage_response(msg: RobotManagementResponseMessage):
         if drone is not None:
             drone.deployment_state = DeploymentState.STORED
 
-        print(
+        logger.info(
             f"[MissionControl] {msg.id} is now marked as stored."
         )
 
@@ -180,15 +194,7 @@ def on_storage_response(msg: RobotManagementResponseMessage):
 def on_exploration_response(msg: ExplorationResponseMessage):
     """Process exploration task responses received from a drone."""
 
-    print(
-        f"\n[MissionControl] Exploration response | "
-        f"Task: {msg.task_id} | "
-        f"Drone: {msg.id} | "
-        f"Status: {msg.status.name}"
-    )
-
-    if msg.reason:
-        print(f"[MissionControl] Reason: {msg.reason}")
+    log_response("Exploration", msg)
 
 # Monitoring callbacks
 
@@ -196,15 +202,7 @@ def on_exploration_response(msg: ExplorationResponseMessage):
 def on_monitoring_response(msg: MonitoringResponseMessage):
     """Process monitoring task responses received from a drone."""
 
-    print(
-        f"\n[MissionControl] Monitoring response | "
-        f"Task: {msg.task_id} | "
-        f"Drone: {msg.id} | "
-        f"Status: {msg.status.name}"
-    )
-
-    if msg.reason:
-        print(f"[MissionControl] Reason: {msg.reason}")
+    log_response("Monitoring", msg)
 
     # A drone that rejected, failed or completed no longer holds its
     # station; the manager fills it.
@@ -235,7 +233,7 @@ def on_obstacle_message(msg: ObstacleMessage):
         mission_control.register_obstacle(obstacle_model)
 
     except ValueError as error:
-        print(f"[MissionControl] Ignored obstacle detection: {error}")
+        logger.warning(f"[MissionControl] Ignored obstacle detection: {error}")
         return
 
     # Ground robots plan around it from now on.
@@ -250,14 +248,7 @@ def on_obstacle_message(msg: ObstacleMessage):
 def on_investigation_response(msg: InvestigationResponseMessage):
     """Process investigation responses received from a ground robot."""
 
-    print(
-        f"\n[MissionControl] Investigation response | "
-        f"Robot: {msg.id} | "
-        f"Status: {msg.status.name}"
-    )
-
-    if msg.reason:
-        print(f"[MissionControl] Reason: {msg.reason}")
+    log_response("Investigation", msg)
 
     investigations.on_response(msg)
 
@@ -279,8 +270,8 @@ def on_civilians(msg: CivilianMessage):
 def on_return_completed(msg: RobotReturnCompletedMessage):
     """Process a robot's return-completed event."""
 
-    print(
-        f"\n[MissionControl] {msg.id} has returned to base."
+    logger.info(
+        f"[MissionControl] {msg.id} has returned to base."
     )
 
     request_storage(msg.id)
@@ -295,10 +286,11 @@ def on_return_completed(msg: RobotReturnCompletedMessage):
 def initialize_handles():
     """Initialize communication endpoint collections."""
 
-    global subscribers, publishers
+    global subscribers, publishers, cleared_sent
 
     subscribers = []
     publishers = []
+    cleared_sent = None
 
     exploration_publishers.clear()
     monitoring_publishers.clear()
@@ -397,6 +389,10 @@ def initialize_pubsub():
         topic=KNOWN_OBSTACLES_TOPIC,
     )
 
+    cleared_pub = Publisher(
+        topic=CLEARED_BUILDINGS_TOPIC,
+    )
+
     # ------------------------------------------------------
     # REGISTER ENDPOINTS
     # ------------------------------------------------------
@@ -417,6 +413,7 @@ def initialize_pubsub():
         deploy_pub,
         store_pub,
         known_obstacles_pub,
+        cleared_pub,
     ])
 
 # Exploration publisher management
@@ -568,7 +565,7 @@ def request_deployment(robot_id: str):
 
     publishers[0].publish(message)
 
-    print(
+    logger.info(
         f"[MissionControl] Deployment requested: {robot_id}"
     )
 
@@ -600,10 +597,10 @@ def send_task(robot_id: str, message) -> None:
         publisher.publish(message)
 
     except TimeoutError as error:
-        print(f"[MissionControl] {what} not sent to {robot_id}: {error}")
+        logger.warning(f"[MissionControl] {what} not sent to {robot_id}: {error}")
         return
 
-    print(f"[MissionControl] {what} sent to {robot_id}.")
+    logger.info(f"[MissionControl] {what} sent to {robot_id}.")
 
 
 def release_monitor(robot_id: str, message: MonitoringReleaseMessage) -> None:
@@ -613,16 +610,36 @@ def release_monitor(robot_id: str, message: MonitoringReleaseMessage) -> None:
         get_release_publisher(robot_id).publish(message)
 
     except TimeoutError as error:
-        print(f"[MissionControl] Release not sent to {robot_id}: {error}")
+        logger.warning(f"[MissionControl] Release not sent to {robot_id}: {error}")
         return
 
-    print(f"[MissionControl] {robot_id} released from monitoring.")
+    logger.info(f"[MissionControl] {robot_id} released from monitoring.")
 
 
 def finish_investigation(robot_id: str, message: InvestigationFinishMessage) -> None:
     """Tell a ground robot to leave its building (repeated until answered)."""
 
     get_finish_publisher(robot_id).publish(message)
+
+
+def publish_cleared(now: float) -> None:
+    """Publish all cleared buildings on a change and every CLEARED_PERIOD.
+
+    The repeats cover lost messages and a simulation that is restarted.
+    """
+
+    global cleared_sent
+
+    buildings = sorted(mission_control.cleared)
+
+    if cleared_sent is not None:
+        last, sent_at = cleared_sent
+
+        if buildings == last and now - sent_at < CLEARED_PERIOD:
+            return
+
+    publishers[3].publish(ClearedBuildingsMessage(buildings=buildings))
+    cleared_sent = (buildings, now)
 
 # Storage
 
@@ -634,7 +651,7 @@ def request_storage(robot_id: str):
 
     publishers[1].publish(message)
 
-    print(
+    logger.info(
         f"[MissionControl] Storage requested: {robot_id}"
     )
 
@@ -654,7 +671,7 @@ def assign_exploration_task(
     drone = mission_control.get_drone(robot_id)
 
     if drone is None:
-        print(
+        logger.warning(
             f"[MissionControl] Drone not found: {robot_id}"
         )
         return
@@ -670,7 +687,7 @@ def assign_exploration_task(
 
     publisher.publish(message)
 
-    print(
+    logger.info(
         f"[MissionControl] Exploration task assigned | "
         f"Task: {task_id} | "
         f"Drone: {robot_id} | "
@@ -711,8 +728,8 @@ def execute_formation_mission(drone_ids, area):
             area, members, pad, mission_control.map.config
         )
     else:
-        print(
-            "[MissionControl] Warning: deployment point unknown; "
+        logger.warning(
+            "[MissionControl] Deployment point unknown; "
             "deploying in rank order."
         )
         deploy_order = members
@@ -726,8 +743,8 @@ def execute_formation_mission(drone_ids, area):
         altitude=mission_control.cruise_altitude,
     )
 
-    print(
-        f"\n[MissionControl] Formation sweep {task_id} | "
+    logger.info(
+        f"[MissionControl] Formation sweep {task_id} | "
         f"Members: {members} | Area: {area} | "
         f"Deployment order: {deploy_order}"
     )
@@ -837,6 +854,12 @@ def prompt_number_of_drones(options, minimum=1):
 # * MENU INTERFACE
 # * ============================================================
 
+def submit(command, args):
+    """Hand a command to the main loop, which logs the result."""
+
+    command_queue.put((command, args))
+    print("[MissionControl] Sent. The result appears in the log.")
+
 # Robot information
 
 
@@ -874,7 +897,8 @@ def display_robots():
 
         print(f" {title}")
 
-        for robot in robots.values():
+        # A copy: the main loop may register a robot meanwhile.
+        for robot in list(robots.values()):
             print(
                 f"  ID: {robot.id} | "
                 f"Status: {robot.status.name} | "
@@ -979,7 +1003,7 @@ def menu_assign_exploration():
         print("[MissionControl] Invalid target coordinates.")
         return
 
-    command_queue.put(("exploration", (robot_id, x, y, z, yaw)))
+    submit("exploration", (robot_id, x, y, z, yaw))
 
 
 # Formation sweep planning menu
@@ -1112,10 +1136,10 @@ def menu_plan_formation_sweep():
 
     print(f"[MissionControl] Sweep area: {area}")
 
-    command_queue.put((
+    submit(
         "plan_formation",
         (drone_ids, area),
-    ))
+    )
 
 # Monitoring menus
 
@@ -1154,7 +1178,7 @@ def menu_plan_monitoring():
         "before their battery runs low."
     )
 
-    command_queue.put(("plan_monitoring", (area, n)))
+    submit("plan_monitoring", (area, n))
 
 
 def prompt_mission_id():
@@ -1213,7 +1237,7 @@ def menu_modify_monitoring():
         print("[MissionControl] No change.")
         return
 
-    command_queue.put(("modify_monitoring", (mission_id, n)))
+    submit("modify_monitoring", (mission_id, n))
 
 
 def menu_end_monitoring():
@@ -1234,7 +1258,7 @@ def menu_end_monitoring():
         print("[MissionControl] Cancelled.")
         return
 
-    command_queue.put(("end_monitoring", mission_id))
+    submit("end_monitoring", mission_id)
 
 
 # Investigation menus
@@ -1339,9 +1363,9 @@ def menu_investigate():
         return
 
     if active:
-        command_queue.put(("add_investigators", (active[0], n)))
+        submit("add_investigators", (active[0], n))
     else:
-        command_queue.put(("investigate", (chosen, n)))
+        submit("investigate", (chosen, n))
 
 
 def menu_end_investigation():
@@ -1380,17 +1404,17 @@ def menu_end_investigation():
         print("[MissionControl] Cancelled.")
         return
 
-    command_queue.put(("end_investigation", investigation_id))
+    submit("end_investigation", investigation_id)
 
 # Manual control menus
 
 
 def menu_deploy_robot():
-    command_queue.put(("deployment", input("Robot ID: ").strip()))
+    submit("deployment", input("Robot ID: ").strip())
 
 
 def menu_store_robot():
-    command_queue.put(("storage", input("Robot ID: ").strip()))
+    submit("storage", input("Robot ID: ").strip())
 
 
 # Main menu
@@ -1398,7 +1422,7 @@ def menu_store_robot():
 # Grouped by task. Options are numbered in this order.
 MENU = (
     ("INFORMATION", (
-        ("List robots", lambda: command_queue.put(("list_robots", None))),
+        ("List robots", display_robots),
         ("List points of interest (POIs)", display_pois),
         ("List detected obstacles", display_obstacles),
     )),
@@ -1487,10 +1511,6 @@ def process_commands():
 
             return False
 
-        elif command == "list_robots":
-
-            display_robots()
-
         elif command == "exploration":
 
             robot_id, x, y, z, yaw = args
@@ -1532,10 +1552,10 @@ def process_commands():
                 mission = monitoring.create(area, n)
 
             except ValueError as error:
-                print(f"[MissionControl] {error}")
+                logger.warning(f"[MissionControl] {error}")
                 continue
 
-            print(
+            logger.info(
                 f"[MissionControl] Monitoring task {mission.mission_id} "
                 f"created: {n} stations."
             )
@@ -1548,10 +1568,10 @@ def process_commands():
                 monitoring.resize(mission_id, n)
 
             except ValueError as error:
-                print(f"[MissionControl] {error}")
+                logger.warning(f"[MissionControl] {error}")
                 continue
 
-            print(
+            logger.info(
                 f"[MissionControl] Monitoring task {mission_id} "
                 + (f"now uses {n} drones." if n else "ended.")
             )
@@ -1562,10 +1582,10 @@ def process_commands():
                 monitoring.end(args)
 
             except ValueError as error:
-                print(f"[MissionControl] {error}")
+                logger.warning(f"[MissionControl] {error}")
                 continue
 
-            print(f"[MissionControl] Monitoring task {args} ended.")
+            logger.info(f"[MissionControl] Monitoring task {args} ended.")
 
         elif command in ("investigate", "add_investigators", "end_investigation"):
 
@@ -1589,10 +1609,10 @@ def process_commands():
                     done = f"{args} ended."
 
             except ValueError as error:
-                print(f"[MissionControl] {error}")
+                logger.warning(f"[MissionControl] {error}")
                 continue
 
-            print(f"[MissionControl] Investigation {done}")
+            logger.info(f"[MissionControl] Investigation {done}")
 
     return True
 
@@ -1622,12 +1642,14 @@ def initialization():
         deploy=request_deployment,
         send=send_task,
         store=request_storage,
+        notify=logger.info,
     )
 
     monitoring = MonitoringManager(
         mission_control,
         deployments,
         release=release_monitor,
+        notify=logger.info,
     )
 
     ground_deployments = DeploymentQueue(
@@ -1642,6 +1664,7 @@ def initialization():
         fleet=lambda: mission_control.ground_robots,
         in_the_way=lambda robot: investigations.blocks_pad(robot),
         wait_for_pad=True,
+        notify=logger.info,
     )
 
     investigations = InvestigationManager(
@@ -1649,6 +1672,7 @@ def initialization():
         ground_deployments,
         finish=finish_investigation,
         store=request_storage,
+        notify=logger.info,
     )
 
     # ------------------------------------------------------
@@ -1669,6 +1693,8 @@ def initialization():
 
 def main():
 
+    log_file = setup_logging()
+
     try:
 
         # --------------------------------------------------
@@ -1688,11 +1714,13 @@ def main():
             daemon=True,
         )
 
-        menu_thread.start()
-
         print(
-            "[MissionControl] Connected and initialized."
+            f"[MissionControl] Connected and initialized.\n"
+            f"[MissionControl] Messages go to {log_file}\n"
+            f"[MissionControl] Follow them in another terminal: {LOG_COMMAND}"
         )
+
+        menu_thread.start()
 
         # --------------------------------------------------
         # MAIN EXECUTION LOOP
@@ -1717,6 +1745,7 @@ def main():
             monitoring.tick(now)
             ground_deployments.tick(now)
             investigations.tick(now)
+            publish_cleared(now)
 
             # Maintain execution frequency.
             elapsed = time.perf_counter() - loop_start
@@ -1726,8 +1755,8 @@ def main():
                 time.sleep(remaining)
 
             else:
-                print(
-                    f"[MissionControl] Warning: "
+                logger.warning(
+                    f"[MissionControl] "
                     f"Execution time exceeded period by "
                     f"{-remaining:.4f} seconds."
                 )

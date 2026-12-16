@@ -1,5 +1,7 @@
 import random
 
+from dcs_world.communication import Subscriber
+from dcs_world.communication.messages import ClearedBuildingsMessage
 from dcs_world.world import Map, MapConfig
 
 
@@ -31,6 +33,12 @@ ROAD_CLEARANCE = None
 
 BUILDING_OPACITY = None
 
+BUILDING_COLOR = [0.65, 0.65, 0.70]
+POI_COLOR = [0.0, 1.0, 0.0]         # not cleared yet
+CLEARED_COLOR = [0.0, 0.3, 1.0]
+
+CLEARED_BUILDINGS_TOPIC = "map.cleared"
+
 
 # * ============================================================
 # * GLOBAL VARIABLES
@@ -47,6 +55,14 @@ sim = None
 
 # Dedicated random generator for visualization.
 visual_rng = None
+
+# Building ID -> (shape handle, color while not cleared).
+building_shapes = {}
+
+# IDs of the buildings shown as cleared.
+shown_cleared = set()
+
+cleared_subscriber = None
 
 
 
@@ -98,7 +114,7 @@ def create_box(name, position, size, color):
 def clear_generated_objects():
     """Remove the previously generated map: every shape and its parent."""
 
-    global generated_objects, map_handle
+    global generated_objects, map_handle, building_shapes, shown_cleared
 
     # sim.removeObjects only removes the objects it is given, not their
     # children, so the shapes are listed explicitly.
@@ -114,6 +130,8 @@ def clear_generated_objects():
 
     generated_objects = []
     map_handle = None
+    building_shapes = {}
+    shown_cleared = set()
 
 
 # * ============================================================
@@ -207,6 +225,8 @@ def visualize_buildings(world_map):
         width = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
         depth = visual_rng.uniform(BUILDING_MIN_SIZE, BUILDING_MAX_SIZE)
 
+        color = POI_COLOR if building.poi_status.is_poi else BUILDING_COLOR
+
         handle = create_box(
             id,
             [
@@ -219,17 +239,10 @@ def visualize_buildings(world_map):
                 depth,
                 BUILDING_HEIGHT
             ],
-            [0.65, 0.65, 0.70]
-        )
-
-        color = [0.0, 1.0, 0.0] if building.poi_status.is_poi else [0.65, 0.65, 0.70]
-
-        sim.setShapeColor(
-            handle,
-            "",
-            sim.colorcomponent_ambient_diffuse,
             color
         )
+        building_shapes[id] = (handle, color)
+
         if BUILDING_OPACITY < 1.0:
             sim.setShapeColor(
                 handle,
@@ -237,6 +250,31 @@ def visualize_buildings(world_map):
                 sim.colorcomponent_transparency,
                 [BUILDING_OPACITY]
             )
+
+
+def on_cleared_buildings(msg: ClearedBuildingsMessage):
+    """Show the buildings Mission Control lists as cleared in blue.
+
+    The message has all of them and is repeated, so only changes are drawn.
+    A building no longer listed (Mission Control was restarted) gets its
+    first color back.
+    """
+
+    global shown_cleared
+
+    cleared = building_shapes.keys() & set(msg.buildings)
+
+    for id in cleared ^ shown_cleared:
+        handle, color = building_shapes[id]
+
+        sim.setShapeColor(
+            handle,
+            "",
+            sim.colorcomponent_ambient_diffuse,
+            CLEARED_COLOR if id in cleared else color
+        )
+
+    shown_cleared = cleared
 
 # * ============================================================
 # * OBSTACLE VISUALIZATION
@@ -318,7 +356,7 @@ def visualize_map(world_map):
 def sysCall_init():
     """Generate and visualize the map when simulation starts."""
 
-    global sim, visual_rng
+    global sim, visual_rng, cleared_subscriber
     
     global SEED, ROWS, COLS, SPACING
     global BUILDING_PROBABILITY, OBSTACLE_PROBABILITY
@@ -353,8 +391,25 @@ def sysCall_init():
 
     visualize_map(world_map)
 
+    cleared_subscriber = Subscriber(
+        topic=CLEARED_BUILDINGS_TOPIC,
+        message_type=ClearedBuildingsMessage,
+        callback=on_cleared_buildings
+    )
+
+
+def sysCall_actuation():
+
+    cleared_subscriber.receive()
+
 
 def sysCall_cleanup():
     """Clean up generated objects when the script stops."""
+
+    global cleared_subscriber
+
+    if cleared_subscriber is not None:
+        cleared_subscriber.close()
+        cleared_subscriber = None
 
     clear_generated_objects()

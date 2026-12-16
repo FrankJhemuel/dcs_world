@@ -411,8 +411,8 @@ check("silent member: the silent drone itself was not stepped",
       run.drones["drone_3"].status == RobotStatus.EXECUTING)
 
 # ------------------------------------------------------------------
-# Monitors hovering on swept intersections (station layer, below the
-# sweep layer): the sweep passes over them.
+# Monitors hovering on swept intersections (station layer, above the
+# roofs): the sweep passes under them.
 # ------------------------------------------------------------------
 
 for seed in (1, 42):
@@ -423,7 +423,7 @@ for seed in (1, 42):
 
     run = fly_formation(world_map, 2, monitors=monitors)
     expected = expected_intersections(run.area, config)
-    label = f"monitors below, seed {seed}"
+    label = f"monitors above, seed {seed}"
     print(f"--- {label}: t={run.time:.0f}s climbs={run.climbs} "
           f"(sweeping {run.sweep_climbs}) "
           f"closest to a monitor={run.min_monitor_distance:.2f}m")

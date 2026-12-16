@@ -14,19 +14,31 @@ against a fake sim and an in-process broker (fake_world.py). Covers:
 - an obstacle found by one robot reaches Mission Control and the others;
 - the base stores a robot that is hidden inside a building;
 - cleanup closes everything and removes the models;
-- the menu: numbering, selection of buildings.
+- the menu: numbering, selection of buildings;
+- generate_map.py: cleared buildings turn blue, and only those;
+- Mission Control's messages go to the log, not to the menu's terminal; the
+  log file and its viewer.
 """
 
 import contextlib
 import io
+import logging
 import math
+import tempfile
+from pathlib import Path
 
 import dcs_world.mission_control as app
+from dcs_world.mission_log import CLEARED, clear_logs, follow, setup_logging
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 
 from checks import check, finish
-from fake_world import HALF_TRACK, WHEEL_RADIUS, Bus, FakeWorld, load_script
+from fake_world import HALF_TRACK, WHEEL_RADIUS, Bus, FakeMapSim, FakeWorld, load_map_script, load_script
+
+# Keeps warnings off stderr; the checks below look at the log themselves.
+app.logger.addHandler(logging.NullHandler())
+
+GREEN, GREY, BLUE = [0.0, 1.0, 0.0], [0.65, 0.65, 0.70], [0.0, 0.3, 1.0]
 
 world_map = Map()
 world_map.generate_map()
@@ -51,6 +63,14 @@ class Simulation:
                 self.scripts[self.world.objects[root].alias] = script
         self.robots = {i: s["self"].robot for i, s in self.scripts.items()}
         self.steps = 0
+        self.menu_output = io.StringIO()   # what Mission Control's main loop prints
+        self.restart_map()
+
+    def restart_map(self):
+        self.map_sim = FakeMapSim()
+        self.map_script = load_map_script(self.map_sim)
+        with contextlib.redirect_stdout(self.output):
+            self.map_script["sysCall_init"]()
 
     def root(self, robot_id):
         return self.base["self"].robots[robot_id]
@@ -61,16 +81,19 @@ class Simulation:
             while self.world.t < end and not condition():
                 self.steps += 1
                 self.base["sysCall_actuation"]()
+                self.map_script["sysCall_actuation"]()
                 for script in self.scripts.values():
                     script["sysCall_actuation"]()
                 self.world.advance()
                 for script in self.scripts.values():
                     script["sysCall_sensing"]()
                 if self.steps % 4 == 0:   # 5 Hz
-                    app.receive_messages()
-                    app.process_commands()
-                    app.ground_deployments.tick(self.world.t)
-                    app.investigations.tick(self.world.t)
+                    with contextlib.redirect_stdout(self.menu_output):
+                        app.receive_messages()
+                        app.process_commands()
+                        app.ground_deployments.tick(self.world.t)
+                        app.investigations.tick(self.world.t)
+                        app.publish_cleared(self.world.t)
         return condition()
 
     def count(self, topic):
@@ -81,13 +104,13 @@ class Simulation:
 print("--- loading")
 sim = Simulation()
 robots, state = sim.robots, sim.base["self"]
-check("5 drones and 3 ground robots loaded",
-      sorted(state.robots) == [f"drone_{n}" for n in range(1, 6)] + [f"ground_robot_{n}" for n in (1, 2, 3)])
+check("8 drones and 5 ground robots loaded",
+      sorted(state.robots) == [f"drone_{n}" for n in range(1, 9)] + [f"ground_robot_{n}" for n in range(1, 6)])
 check("each kind at its own deployment point",
       sim.world.objects[sim.root("drone_1")].position == [10.0, 10.0, 1.0]
       and sim.world.objects[sim.root("ground_robot_1")].position == [0.0, 0.0, 0.5])
 check("only the ground robots are scaled, once each",
-      sim.world.scaled == [("ground_robot", sim.base["GROUND_ROBOT_SCALE"])] * 3, sim.world.scaled)
+      sim.world.scaled == [("ground_robot", sim.base["GROUND_ROBOT_SCALE"])] * 5, sim.world.scaled)
 check("all stored out of sight", not any(sim.world.present(h) for h in state.robots.values()))
 check("no ground robot publisher uses a handshake",
       not any(p.handshake for s in sim.scripts.values() for p in s["self"].publishers))
@@ -120,7 +143,7 @@ check("stored: status ~1 Hz", 9 <= sim.count("ground_robot_1.status") <= 11, sim
 for label, options in (("no dummy", {"ground_point": False}),):
     other = Simulation(**options)
     check(f"{label}: drones still load, with a warning",
-          len(other.base["self"].robots) == 5 and "WARNING" in other.output.getvalue())
+          len(other.base["self"].robots) == 8 and "WARNING" in other.output.getvalue())
 other = Simulation(prox=False)
 check("no prox_front: a warning, no error", "no prox_front" in other.output.getvalue())
 
@@ -134,6 +157,14 @@ for b in world_map.buildings:
     app.mission_control.register_poi(POIModel(0.0, "drone_1", b.id))
 with contextlib.redirect_stdout(sim.output):
     app.command_queue.put(("investigate", ([building.id], 1)))
+logged = []
+handler = logging.Handler()
+handler.emit = lambda record: logged.append(record.getMessage())
+app.logger.addHandler(handler)
+app.logger.setLevel(logging.INFO)
+first_colors = {b.id: GREEN if b.poi_status.is_poi else GREY for b in world_map.buildings}
+check("map: POIs start green, other buildings grey", sim.map_sim.colors("building_") == first_colors)
+color_calls = sim.map_sim.color_calls
 check("robot goes inside", sim.run(lambda: any(r.hidden for r in robots.values())))
 robot = next(r for r in robots.values() if r.hidden)
 root = sim.root(robot.id)
@@ -149,6 +180,7 @@ with contextlib.redirect_stdout(io.StringIO()) as listing:
     app.display_robots()
 check("lists show the progress and the robot's building",
       f"IN PROGRESS" in listing.getvalue() and f"INVESTIGATING ({building.id})" in listing.getvalue())
+check("map: still green during the investigation", sim.map_sim.colors("building_") == first_colors)
 check("cleared", sim.run(lambda: building.id in app.mission_control.cleared))
 check("appears again at the same place", sim.run(lambda: sim.world.present(root), 60)
       and math.dist(place, sim.world.objects[root].position) < 0.03)
@@ -158,6 +190,28 @@ sim.run(limit=2)
 with contextlib.redirect_stdout(io.StringIO()) as listing:
     app.display_pois()
 check("civilians reach the POI list", f"CLEARED, civilians: {building.poi_status.n_civ}" in listing.getvalue())
+blue = first_colors | {building.id: BLUE}
+check("map: the cleared building is blue, the others unchanged", sim.map_sim.colors("building_") == blue)
+check("map: colored once, although the message is repeated",
+      sim.count("map.cleared") > 5 and sim.map_sim.color_calls == color_calls + 1, sim.map_sim.color_calls - color_calls)
+sim.restart_map()
+sim.run(limit=3)
+check("map: blue again after the simulation is restarted", sim.map_sim.colors("building_") == blue)
+app.mission_control.cleared.clear()
+sim.run(limit=1)
+check("map: green again if Mission Control was restarted", sim.map_sim.colors("building_") == first_colors)
+app.mission_control.cleared.add(building.id)
+subscriber = sim.map_script["sysCall_init"].__globals__["cleared_subscriber"]
+sim.map_script["sysCall_cleanup"]()
+check("map: cleanup closes the subscriber and removes the shapes", subscriber.closed and not sim.map_sim.shapes)
+sim.restart_map()
+check("menu terminal: the main loop and the callbacks print nothing", sim.menu_output.getvalue() == "",
+      sim.menu_output.getvalue()[:200])
+check("log: command, responses and notices",
+      all(any(text in line for line in logged) for text in (
+          "Investigation 1 started", f"Deployment requested: {robot.id}", "Deployment response", "Investigation response",
+          f"{building.id} is cleared.", f"{robot.id} has returned to base", "Storage response")), logged)
+app.logger.removeHandler(handler)
 check("no contact with the map", not sim.world.contacts, sim.world.contacts[:3])
 found = [m.obstacle_id for t, m in sim.bus.log if t == f"{robot.id}.obstacle"]
 check("obstacles found are reported once and registered",
@@ -233,9 +287,65 @@ for b in world_map.buildings:
     app.mission_control.register_poi(POIModel(0.0, "drone_1", b.id))
 answers = iter(["1,2", "2"])
 app.input = lambda prompt="": next(answers)
-with contextlib.redirect_stdout(io.StringIO()):
+with contextlib.redirect_stdout(io.StringIO()) as shown:
     app.MENU_ACTIONS["9"]()
+check("the menu says where the result appears", "appears in the log" in shown.getvalue())
 check("option 9 queues the chosen buildings and robots",
       app.command_queue.get_nowait() == ("investigate", (app.mission_control.open_pois[:2], 2)))
+
+with contextlib.redirect_stdout(io.StringIO()) as shown:
+    app.MENU_ACTIONS["1"]()
+check("option 1 lists the robots at once", "ground_robot_1" in shown.getvalue() and app.command_queue.empty())
+
+# ------------------------------------------------------------------
+print("--- log file and viewer")
+
+
+def read_new(viewer):
+    """Everything the viewer has until it runs out (a rotation gives one more try)."""
+    text = ""
+    while new := next(viewer):
+        text += new
+    return text
+
+
+root_logger = logging.getLogger("dcs_world")
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / "logs" / "mission_control.log"
+    viewer = follow(path, history=2)
+    check("viewer waits for the file", next(viewer) == "")
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+        setup_logging(path)
+        for n in range(3):
+            app.logger.info(f"old {n}")
+        app.logger.warning("[MissionControl] failed 100% %s")
+    check("logging prints nothing on the terminal", out.getvalue() == "", out.getvalue())
+    lines = path.read_text().splitlines()
+    check("file: session line, then a line per message with level",
+          len(lines) == 5 and "Session" in lines[0] and "INFO" in lines[1] and "WARNING" in lines[4]
+          and lines[4].endswith("failed 100% %s"), lines)
+    text = read_new(viewer)
+    check("viewer shows the last lines", "old 2" in text and "100%" in text and "old 1" not in text, text)
+    app.logger.info("new")
+    check("viewer shows new lines", read_new(viewer).endswith("new\n"))
+    app.logger.info("before rotation")
+    root_logger.handlers[-1].doRollover()
+    app.logger.info("after rotation")
+    text = read_new(viewer)
+    check("viewer follows a rotation without losing lines",
+          "before rotation" in text and "after rotation" in text and text.count("\n") == 2, text)
+    clear_logs(path)
+    check("clearing empties the log and deletes the old ones",
+          path.read_text() == "" and list(path.parent.iterdir()) == [path])
+    check("an open viewer notices", read_new(viewer) == CLEARED)
+    app.logger.info("after clearing")
+    text = read_new(viewer)
+    check("Mission Control goes on writing at the start of the file",
+          text.endswith("after clearing\n") and path.read_text() == text, text)
+    clear_logs(Path(folder) / "none.log")
+    viewer.close()
+    handler = root_logger.handlers[-1]
+    root_logger.removeHandler(handler)
+    handler.close()
 
 finish()

@@ -1,4 +1,6 @@
-max_speed: 0.15
+# m/s. In the scenario checks, 0.3 climbs more and at 0.35 drones returning
+# together can get stuck.
+max_speed: 0.25
 max_accel: 0.5
 charge_use_rate_per_meter: 0.1
 

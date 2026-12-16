@@ -23,3 +23,8 @@ leave_offset: 1.0
 # A monitor waiting above its station for something below to leave moves
 # aside after this long (s) above the roofs, then comes back.
 station_wait_timeout: 30.0
+
+# After something was below it, a descending monitor waits until the space
+# below has been clear for this long (s), so the drone it replaces is well
+# away before it comes down.
+descend_clear_time: 3.0

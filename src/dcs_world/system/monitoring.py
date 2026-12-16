@@ -13,7 +13,8 @@ the user's involvement:
   relief_factor x that + relief_margin, a replacement is sent;
 - handover: the replacement waits above the station (the occupant is below
   it). Once it is there, the occupant is released: it leaves along the
-  street, climbs and flies home, and the replacement descends;
+  street, climbs and flies home, and the replacement descends once the
+  space below has been clear for descend_clear_time;
 - if no drone is available, the user is told once; the occupant stays
   until its battery forces it home. The user is told again once the
   station is covered.

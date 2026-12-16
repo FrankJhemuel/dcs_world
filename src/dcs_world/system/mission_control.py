@@ -72,7 +72,7 @@ class MissionControl:
         )
         self.cruise_altitude: float = self.nav_config.cruise_altitude
 
-        # Monitors hover on their station below the sweep layer.
+        # Monitors hover on their station at roof height, above the sweep.
         self.station_altitude: float = self.nav_config.station_altitude
 
         # Battery estimate for formation sweeps.

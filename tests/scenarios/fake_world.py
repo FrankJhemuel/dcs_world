@@ -314,6 +314,60 @@ class ScriptView:
         raise KeyError(path)
 
 
+class FakeMapSim:
+    """The `sim` module for generate_map.py: shapes with a name and a color."""
+
+    primitiveshape_cuboid = 1
+    colorcomponent_ambient_diffuse = 2
+    colorcomponent_transparency = 3
+    shapeintparam_respondable = 4
+
+    def __init__(self):
+        self.shapes = {}        # handle -> {"alias", "color"}
+        self.next = 1
+        self.color_calls = 0
+
+    def createDummy(self, size):
+        handle, self.next = self.next, self.next + 1
+        self.shapes[handle] = {"alias": "", "color": None}
+        return handle
+
+    def createPrimitiveShape(self, kind, size, options):
+        return self.createDummy(0)
+
+    def setObjectAlias(self, handle, alias, options=0):
+        self.shapes[handle]["alias"] = alias
+
+    def setShapeColor(self, handle, name, component, color):
+        self.color_calls += 1
+        if component == self.colorcomponent_ambient_diffuse:
+            self.shapes[handle]["color"] = list(color)
+
+    def setObjectPosition(self, *args):
+        pass
+
+    setObjectParent = setObjectInt32Param = setObjectPosition
+
+    def removeObjects(self, handles):
+        for handle in handles:
+            del self.shapes[handle]
+
+    def colors(self, prefix):
+        return {s["alias"]: s["color"] for s in self.shapes.values() if s["alias"].startswith(prefix)}
+
+
+def load_map_script(map_sim):
+    """Load coppelia/generate_map.py. Not initialized.
+
+    As a module, unlike load_script: it keeps its state in globals, which
+    runpy clears when it returns.
+    """
+    script = {"__name__": "generate_map", "require": lambda name: map_sim}
+    source = COPPELIA / "generate_map.py"
+    exec(compile(source.read_text(), str(source), "exec"), script)
+    return script
+
+
 def load_script(filename, world, root):
     """Load a script of coppelia/ as a child of `root`. Not initialized."""
     view = ScriptView(world, root)

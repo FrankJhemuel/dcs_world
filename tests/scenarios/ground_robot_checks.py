@@ -352,9 +352,9 @@ check("3 robots, 1 building: cleared sooner, all home", done
 check("3 robots, 1 building: several inside at once, all COMPLETED", max(seen) >= 2 and work == 3, work)
 check("3 robots, 1 building: no contact", control.clean(), control.sim.contacts[:3])
 
-for n, count in ((1, 4), (2, 6), (3, 3), (3, 2)):
-    control = Control()
-    chosen = near_ids[:count]
+for n, count in ((1, 4), (2, 6), (3, 3), (3, 2), (5, 5), (5, 12)):
+    control = Control(socs=(100.0,) * max(3, n))
+    chosen = (near_ids if count <= len(near_ids) else ids)[:count]
     control.manager.create(chosen, n)
     used = set()
 

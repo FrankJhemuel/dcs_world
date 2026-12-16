@@ -23,8 +23,8 @@ from dcs_world.coppelia.utils import (
 # * CONFIGURATION
 # * ============================================================
 
-NUM_DRONES = 5
-NUM_GROUND_ROBOTS = 3
+NUM_DRONES = 8
+NUM_GROUND_ROBOTS = 5
 
 # The ground robots are scaled by this when loaded, so they can turn in the
 # streets. Scales everything, also the range of prox_front. 1.0 = as saved.

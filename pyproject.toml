@@ -35,4 +35,5 @@ addopts = ["-p", "pytest_cov"]
 
 [project.scripts]
 mission_control = "dcs_world.mission_control:main"
+mission_control_logs = "dcs_world.mission_log:main"
 broker = "dcs_world.communication.broker:main"

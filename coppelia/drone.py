@@ -594,9 +594,9 @@ def read_below():
     Hits on the drone itself, the ground and roads are ignored, so a hit is
     a roof, a ground obstacle or another drone: something the drone must not
     descend onto. Ground obstacles are also recorded in detected_obstacles,
-    and buildings in detected_buildings (POIs). A roof is only below the
-    drone during a hop, at least 0.6 m down, so DETECTION_RANGE is not
-    applied here: the sensor's own reach is the limit.
+    and buildings in detected_buildings (POIs), without DETECTION_RANGE: the
+    sensor's own reach is the limit. A roof is only below the drone at the
+    escape altitude, about 0.5 m down.
     """
 
     result, distance, _, object_handle, _ = read_sensor(self.prox_below)

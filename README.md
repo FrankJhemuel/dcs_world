@@ -8,6 +8,7 @@ A Python library and CoppeliaSim setup for simulating a fleet of drones that exp
 - [dcs\_world](#dcs_world)
   - [Table of Contents](#table-of-contents)
   - [Overview](#overview)
+  - [Presentation Material](#presentation-material)
   - [Repository Layout](#repository-layout)
   - [Setup](#setup)
     - [Requirements](#requirements)
@@ -61,6 +62,17 @@ The system runs as several independent processes that communicate over a ZeroMQ 
 
 Both CoppeliaSim and Mission Control generate the map from the same `config/map_config.yaml`, so building IDs and positions match on both sides without being transmitted.
 
+## Presentation Material
+
+The [`presentation/`](presentation/) folder explains the project with pictures and short demos. Clone or download the repository, then open the files locally (GitHub shows HTML files as source code).
+
+- [`slides.pptx`](presentation/slides.pptx): the slides for PowerPoint, with editable text, speaker notes and the demos as videos.
+- [`index.html`](presentation/index.html): the same slides in a browser, with interactive demos. Arrow keys move, space plays or pauses, F is full screen.
+- [`study_guide.html`](presentation/study_guide.html): how everything works in more depth, with the classes, a live demo script, and likely questions with answers.
+- [`images/`](presentation/images/) and [`videos/`](presentation/videos/): every diagram (PNG and SVG) and demo (MP4), to use in other slides.
+
+The demos are recorded from the project's robot code in its test simulator, not in CoppeliaSim.
+
 ## Repository Layout
 
 ```text
@@ -76,6 +88,7 @@ dcs_world/
 │       ├── dcs_sim.ttt          Main simulation scene
 │       ├── drone.ttt            Scene containing a single drone
 │       └── base.ttt             Scene containing the base
+├── presentation/                Slides, study guide, diagrams and demo videos
 └── src/dcs_world/
     ├── communication/           ZeroMQ pub/sub layer, messages, serializer, broker
     ├── config/                  YAML configuration loader
@@ -90,7 +103,8 @@ dcs_world/
     ├── system/                  MissionControl class and the models it keeps of robots/POIs/obstacles,
     │                            the deployment queue, the monitoring and the investigation manager
     ├── world/                   Procedural grid map generation
-    └── mission_control.py       Mission Control application (entry point)
+    ├── mission_control.py       Mission Control application (entry point)
+    └── mission_log.py           Mission Control's log file and its viewer (entry point)
 ```
 
 `archive/` folders contain old code kept for reference and are not used.
@@ -155,15 +169,22 @@ uv run broker
 
 # 2. Mission Control
 uv run mission_control
+
+# 3. Mission Control's log (optional)
+uv run mission_control_logs
 ```
 
-3. Open `coppelia/scene/dcs_sim.ttt` in CoppeliaSim and start the simulation.
+4. Open `coppelia/scene/dcs_sim.ttt` in CoppeliaSim and start the simulation.
 
-On start, the scene generates the map, and the base loads 5 drones (`drone_1` … `drone_5`) in the stored state, as well as 3 ground robots (`ground_robot_1` … `ground_robot_3`) if their model and the `GroundDeploymentPoint` dummy exist. The robots announce themselves to Mission Control, which registers them automatically. Mission Control can also be started after the simulation: stored drones repeat their status once per second.
+On start, the scene generates the map, and the base loads the drones (`drone_1`, `drone_2`, …) in the stored state, as well as the ground robots (`ground_robot_1`, `ground_robot_2`, …) if their model and the `GroundDeploymentPoint` dummy exist. How many it loads is set by `NUM_DRONES` and `NUM_GROUND_ROBOTS` at the top of `coppelia/base.py`. The robots announce themselves to Mission Control, which registers them automatically. Mission Control can also be started after the simulation: stored drones repeat their status once per second.
+
+In the scene, points of interest (POIs) are green and other buildings are grey. A POI turns blue once the ground robots have cleared it.
 
 Stopping the simulation removes the generated map and the loaded drones, so the scene is clean for the next run.
 
 ### Mission Control Menu
+
+The menu has its terminal to itself. Everything that happens in the background (responses from robots, deployments, notices, warnings, and the result of each command) goes to `logs/mission_control.log`. `uv run mission_control_logs` shows the last lines of that file and then follows it live; it can be started and stopped at any time. The file is kept between sessions. At 5 MB a new one is started, and the last three old ones are kept. `uv run mission_control_logs --clear` empties the log and deletes the old ones; this also works while Mission Control is running.
 
 | Option | Action |
 |---|---|
@@ -241,12 +262,12 @@ Battery is consumed in proportion to the 3D distance flown. A monitoring drone a
   - Each hit is stored with the surface normal of what was hit.
   - Points are remembered for 0.5 s, so a sensor that flickers at the edge of its range doesn't make the avoidance jitter. A new hit replaces any remembered point within 0.1 m of it, so a wall seen repeatedly isn't counted several times.
   - Buildings within `DETECTION_RANGE` are reported as possible POIs.
-  - The downward sensor is not used for avoidance. It reports ground obstacles the drone flies over as obstacle detections, and roofs below (during a hop) as possible POIs. When descending, it keeps the drone from landing on something (see below).
+  - The downward sensor is not used for avoidance. It reports ground obstacles the drone flies over as obstacle detections, and roofs below (during a hop or while crossing above them) as possible POIs. When descending, it keeps the drone from landing on something (see below).
   - The upward sensor only reports another drone above.
 - **Vertical guards.** These hold for every drone, whatever its task, and only stop vertical movement:
   - A drone never climbs while something is above it. A climb is paused until the space above is clear.
   - In normal navigation, a drone does not descend while something closer than `below_clearance` below it reaches above the altitude it is descending to. It keeps moving horizontally, so it slides out from over the other drone and then descends. The base pad sits below the drone's home altitude, so it never blocks a landing.
-  - A hop's climb that stays blocked for `climb_wait_timeout` is given up: the drone goes back to normal navigation and hops again later if it is still stuck. This keeps two drones from waiting on each other.
+  - A hop's climb that stays blocked for `climb_wait_timeout`, for example under a monitor holding its station, moves `leave_offset` aside along the street and climbs there. If that is blocked too, the drone tries the other directions.
 - **Potential field.**
   - The drone is pulled toward its target and pushed away from obstacles within `influence_distance`. Both the pull and the push are capped at the drone's maximum speed, so neither can drown out the other. This matters in the 1 m streets between buildings, where both walls are always in range.
   - The push follows the surface normal, i.e. directly off the wall. This keeps a wall seen at a shallow angle from pushing the drone backwards.
@@ -272,10 +293,12 @@ The same navigation is used for exploration and returning to base. Monitors fly 
 | Layer | Altitude | Used by |
 |---|---|---|
 | Sweep layer | `cruise_altitude` (1.3 m) | Formation sweeps and single waypoints (option 5), below the roofs so the side sensors see the buildings, and low enough for the downward sensor to see ground obstacles |
-| Station layer | `station_altitude` (0.9 m) | Monitors, only while on their station (an intersection) |
-| Above the roofs | `escape_altitude` (2.6 m) | Hops, and monitors travelling to and from their station |
+| Station layer | `station_altitude` (2.0 m) | Monitors on their station: over an intersection, at roof height |
+| Travel layer | `escape_altitude` (2.5 m) | Hops, and monitors travelling to and from their station |
 
-Sweep drones therefore pass over monitors without seeing them as obstacles. A sweep drone that hops onto an intersection where a monitor hovers sees it with the downward sensor and hops on to the next intersection, or accepts its target from above.
+Sweep drones therefore pass under monitors without seeing them as obstacles. The travel layer is 0.5 m above the stations: high enough that Mission Control sees a waiting replacement as above the station and that the two drones stay apart, and close enough that the replacement sees the monitor with its downward sensor. Keep that gap between 0.5 and 1.0 m when changing the altitudes.
+
+A sweep drone that hops onto an intersection where a monitor hovers sees it with the downward sensor and hops on to the next intersection, or accepts its target from above.
 
 ### Formation Sweep
 
@@ -295,10 +318,10 @@ A formation sweep is decentralized. Mission Control sends every member the same 
 A monitoring task keeps drones hovering over an area for as long as it runs. Mission Control does all the staffing; the user only sets the area and the number of drones.
 
 - **Stations.** The area is split into as many regions as drones (a grid close to square), and each region's station is its intersection nearest to the region's centre.
-- **Getting there.** A monitor climbs in place to `escape_altitude`, crosses straight to its station above the roofs, and descends vertically to `station_altitude`. If something is below it (the drone it replaces, or a sweep drone passing), it waits above until the space is clear. After `station_wait_timeout` it moves `leave_offset` aside above the roofs, pauses and comes back, so a drone below that has to climb out can do so.
+- **Getting there.** A monitor climbs in place to `escape_altitude`, crosses straight to its station, and descends vertically to `station_altitude`. If something is below it (the drone it replaces, or a drone passing), it waits above until the space has been clear for `descend_clear_time`. After `station_wait_timeout` it moves `leave_offset` aside above the roofs, pauses and comes back, so a drone below that has to climb out can do so.
 - **Holding.** On its station the drone hovers and uses `charge_use_rate_per_second_idling`. Its task stays `MONITORING`.
-- **Relief.** Mission Control compares each monitor's hover time left (its charge above what it needs to fly home) with how long a replacement takes from the deployment point. When the time left is at most `relief_factor` × that + `relief_margin`, it deploys the eligible drone with the most charge to the same station. The replacement waits above the station. Once Mission Control sees it there, it releases the old drone, which reports `COMPLETED`, and the replacement descends.
-- **Leaving.** A released drone first moves `leave_offset` along the street at the station altitude, out from under its replacement, then climbs, crosses above the roofs and lands at the base, where it is stored. A climb blocked for `climb_wait_timeout` moves on along the street and tries again. A drone whose battery runs low leaves the same way, reporting `FAILED`.
+- **Relief.** Mission Control compares each monitor's hover time left (its charge above what it needs to fly home) with how long a replacement takes from the deployment point. When the time left is at most `relief_factor` × that + `relief_margin`, it deploys the eligible drone with the most charge to the same station. The replacement waits above the station. Once Mission Control sees it there, it releases the old drone, which reports `COMPLETED` and leaves. The replacement descends once the old drone is well away, so the station is empty for only a few seconds.
+- **Leaving.** A released drone first moves `leave_offset` along the street at the station altitude, out from under its replacement, then climbs to `escape_altitude`, crosses above the roofs and lands at the base, where it is stored. A climb blocked for `climb_wait_timeout` moves on along the street and tries again. A drone whose battery runs low leaves the same way, reporting `FAILED`.
 - **No drone available.** If no drone has the charge for a station that needs one, Mission Control prints one notice for that station. The old drone stays until its battery sends it home. Once a drone is sent to the station again, Mission Control prints a second notice.
 - **Changing the number of drones.** The stations are recomputed for the same area. With fewer stations, the drones with the least charge fly home first. The remaining drones are matched to the new stations, closest first, and those that need to move fly there above the roofs. New stations get drones from the available ones.
 - **Ending.** Every drone of the task flies home, and drones still waiting for deployment are taken out of the queue.
@@ -316,7 +339,7 @@ Ground robots clear the POIs the drones find. They have the same states and the 
 
 **Dividing the load.** Every chosen building gets one robot first. Robots left over join the building with the longest estimated finish time (drive there + clear time). With more buildings than robots, the remaining buildings wait, and a robot that is done gets the one it can reach soonest, if it has the charge for it.
 
-**Charge.** A robot is sent to a building only if its charge covers the route there and home (× `route_margin`), clearing the building alone, and the reserve. One that runs low anyway reports `FAILED` and drives home. Its work counts, and Mission Control sends another robot once one is eligible. If there is none, it prints one notice and the building waits. A building no robot can reach, or where robots fail three times in a row, is skipped with a notice.
+**Charge.** A robot is sent to a building only if its charge covers the route there and home (× `route_margin`), clearing the building alone, and the reserve. One that runs low anyway reports `FAILED` and drives home. Its work counts, and Mission Control sends another robot once one is eligible. If there is none, it logs one notice and the building waits. A building no robot can reach, or where robots fail three times in a row, is skipped with a notice.
 
 ### Driving
 
@@ -366,6 +389,7 @@ Messages are Python dataclasses serialized as JSON and exchanged through the bro
 | `<ground robot>.investigate.finish` | Mission Control → ground robot | `InvestigationFinishMessage`, with the next building if there is one. Repeated until the robot answers `COMPLETED` |
 | `<ground robot>.civilians` | ground robot → Mission Control | `CivilianMessage` |
 | `ground.obstacles` | Mission Control → ground robots | `KnownObstaclesMessage` |
+| `map.cleared` | Mission Control → map script | `ClearedBuildingsMessage`: all cleared buildings, sent on every change and repeated every 2 s |
 | `ground.state.<ground robot>` | ground robot → other ground robots | `GroundRobotStateMessage` |
 
 Robots send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. The status includes the drone's base location, which Mission Control uses for the charge estimate. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Each detected ground obstacle is also reported once per drone.
@@ -384,8 +408,8 @@ All configuration files are in `config/`. Values not set in a file fall back to 
 | `building_config.yaml` | `Building` | Probability that a building is a POI, civilian count range, clear time range, collapse probability |
 | `drone_config.yaml` | `Drone` | `max_speed`, battery consumption per meter and per second hovering (`charge_use_rate_per_second_idling`), `battery_reserve`, `return_safety_factor`, `battery_charge_rate` |
 | `ground_robot_config.yaml` | `GroundRobot`, Mission Control | `max_speed`, `max_turn_rate`, `turn_gain` (makes up for wheel slip when turning), battery, `route_margin` of the estimates, `claim_timeout`, `stuck_time`, `pad_clearance` |
-| `nav_controller_config.yaml` | `NavigationController`, Mission Control | Speed limits, controller gains, goal tolerances, obstacle influence distance and repulsion gain, hop over obstacles (altitude, stuck detection, timeout), altitude layers (`cruise_altitude`, `station_altitude`), vertical guards (`below_clearance`, `climb_wait_timeout`) |
-| `monitoring_config.yaml` | `Drone`, Mission Control | `min_monitor_time` (eligibility), relief timing (`relief_factor`, `relief_margin`, `deploy_overhead`), `leave_offset`, `station_wait_timeout` |
+| `nav_controller_config.yaml` | `NavigationController`, Mission Control | Speed limits, controller gains, goal tolerances, obstacle influence distance and repulsion gain, hop over obstacles (altitude, stuck detection, timeout), altitude layers (`cruise_altitude`, `station_altitude`, `escape_altitude`), vertical guards (`below_clearance`, `climb_wait_timeout`) |
+| `monitoring_config.yaml` | `Drone`, Mission Control | `min_monitor_time` (eligibility), relief timing (`relief_factor`, `relief_margin`, `deploy_overhead`), `leave_offset`, `station_wait_timeout`, `descend_clear_time` |
 | `formation_config.yaml` | `FormationSweep`, Mission Control | `peer_timeout`, `assembly_timeout`, `state_period`, speed matching (`speed_gain`, `min_speed_scale`), deployment of every mission (`pad_clearance`, `pad_clear_timeout`), `energy_margin` of the charge estimates |
 
 Changing `map_config.yaml` changes the map in both CoppeliaSim and Mission Control. Restart both after editing it.
@@ -401,7 +425,7 @@ uv build           # build the package
 
 Project files:
 
-- `pyproject.toml`: package metadata, dependencies, entry points (`broker`, `mission_control`) and build configuration.
+- `pyproject.toml`: package metadata, dependencies, entry points (`broker`, `mission_control`, `mission_control_logs`) and build configuration.
 - `uv.lock`: resolved dependency versions for reproducible environments.
 - `.python-version`: Python version used by the project.
 - `src/dcs_world/py.typed`: marks the package as typed for static type checkers.
@@ -419,6 +443,7 @@ Project files:
 - Obstacle points are measured from the physical quadcopter in the scene, while navigation uses the drone's simulated pose. At the current speeds the difference between the two is small.
 - Ground robots follow the road network only. One that is blocked on every side waits and tries again; it has no equivalent of the drone's hop.
 - A ground robot that stops for good in a street (for example a crashed script) keeps that street occupied for the others.
+- With four or more ground robots, a robot leaving the base can block, and be blocked by, a queue of robots coming home if a single street leads to the base. Ending the investigation doesn't help; store one of the robots (option 12). A single investigation sends all robots out and later home, so it normally doesn't happen there. It is more likely when a new one starts while robots are still returning.
 - A ground robot that was deployed by hand and has no task occupies the deployment point: no other ground robot is deployed until it gets a task or is stored.
 - If the robot that finishes a building's work leaves it in the same moment because of low battery, the building is cleared but its civilians are not reported.
 - Drones don't use the A* `PathPlanner`; they fly straight to their waypoints.

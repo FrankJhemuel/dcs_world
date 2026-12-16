@@ -29,3 +29,7 @@ class MonitoringConfig:
     # A monitor waiting above its station for something below to leave
     # moves aside after this long (s), then comes back.
     station_wait_timeout: float = 30.0
+
+    # After something was below it, a descending monitor waits until the
+    # space below has been clear for this long (s).
+    descend_clear_time: float = 3.0

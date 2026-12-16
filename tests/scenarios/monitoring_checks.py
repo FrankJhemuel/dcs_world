@@ -12,20 +12,23 @@ downward sensors (sim_harness.sense / sense_vertical).
 
 Checks:
 - drones are deployed one at a time with the pad clear, fly to their
-  stations above the roofs, descend to the station altitude and hold there,
-  using charge at the hover rate;
+  stations above the roofs, descend to the station altitude (roof height, above
+  an intersection) and hold there, using charge at the hover rate;
 - relief: a replacement arrives before the occupant has to leave on low
   battery, waits above, the occupant is released, leaves and gets home; the
-  station is uncovered only briefly; drones keep apart;
+  replacement comes down only once it has been clear for descend_clear_time;
+  the station is uncovered only briefly; drones keep apart. Also two reliefs
+  at the same time;
 - no drone available: one notice, the occupant stays until its battery
   forces it home, then a notice once the station is covered again;
 - resize 2 -> 3 -> 2 -> 0, end with a drone still queued, end right after
   a resize (new stations not sent yet), two missions at once;
 - vertical guards: a climb under a hovering drone pauses; a descent over one
   stops and resumes once it has moved; a hop onto a monitored intersection
-  stays above the monitor; mutual waits are broken (hop climb under a monitor
-  waiting above its station; a monitor waiting above a station that stays
-  blocked moves aside); the queue does not deploy while a drone is at the pad.
+  stays above the monitor; a drone stuck right under a monitor moves aside,
+  climbs there and finishes, also out of a dead end; mutual waits are broken
+  (a monitor waiting above a station that stays blocked moves aside); the
+  queue does not deploy while a drone is at the pad.
 """
 
 import math
@@ -48,8 +51,14 @@ from dcs_world.system.monitoring import MonitoringManager
 from checks import check, finish
 from sim_harness import (
     DETECTION_PERIOD,
+    DOWN_REACH,
+    DRONE_HALF_HEIGHT,
     MERGE_DISTANCE,
     OBSTACLE_MEMORY,
+    ROOF_HEIGHT,
+    SIDE_BAND,
+    UP_REACH,
+    box,
     inside_building,
     map_boxes,
     sense,
@@ -62,6 +71,9 @@ AREA = (0.0, 8.0, 0.0, 8.0)
 DT = 0.05
 MC_PERIOD = 0.2             # Mission Control runs at 5 Hz
 MIN_SEPARATION = 0.3        # m between any two drones (3D)
+
+nav = Drone(id="probe").navigation_controller.config
+CRUISE, STATION, TRAVEL = nav.cruise_altitude, nav.station_altitude, nav.escape_altitude
 
 
 def model(drone):
@@ -249,11 +261,17 @@ holders = world.on_station(mission)
 check("2 stations: both covered", covered, f"t={world.t:.0f}s {holders}")
 check("2 stations: stations at the station altitude",
       all(abs(s.point.z - world.mc.station_altitude) < 1e-9 for s in mission.stations))
+check("layers: sweep < roofs <= stations < travel",
+      CRUISE < ROOF_HEIGHT <= STATION < TRAVEL, (CRUISE, ROOF_HEIGHT, STATION, TRAVEL))
+check("layers: a waiting replacement counts as above the station, is out of "
+      "the side sensors' band and sees the monitor with prox_below",
+      max(MonitoringManager.HANDOVER_HEIGHT, SIDE_BAND) + nav.altitude_tolerance
+      < TRAVEL - STATION < DOWN_REACH, f"{TRAVEL - STATION:.2f} m")
 first, second = sorted(world.deploy_times, key=lambda d: world.deploy_times[d][0])[:2]
 gap = world.deploy_times[second][0] - world.deploy_times[first][0]
 check("2 stations: deployed one after the other (>= 5 s apart)", gap >= 5.0, f"{gap:.1f} s")
 check("2 stations: crossed above the roofs",
-      all(world.max_z[d] >= 2.5 for d in holders.values()),
+      all(world.max_z[d] >= TRAVEL - 0.15 for d in holders.values()),
       {d: round(world.max_z[d], 2) for d in holders.values()})
 check("2 stations: no building hit", not world.hit)
 check("2 stations: drones keep apart", world.min_separation >= MIN_SEPARATION,
@@ -285,10 +303,22 @@ occupant.soc = 34.0
 
 uncovered, longest, last_covered = 0.0, 0.0, world.t
 handed_over = False
+pair_gap = float("inf")     # closest the two drones get during the handover
+last_below = None           # last time the relief saw something below
+came_down = None            # when the relief started its descent after that
 
 
 def track():
-    global longest, last_covered, handed_over
+    global longest, last_covered, handed_over, pair_gap, last_below, came_down
+    new, old = world.drones[relief_id], occupant
+    p, q = new.pose, old.pose
+    if new.deployment_state == old.deployment_state == DeploymentState.DEPLOYED:
+        pair_gap = min(pair_gap, math.dist((p.x, p.y, p.z), (q.x, q.y, q.z)))
+    if came_down is None and new._route_phase == "descend":
+        if new.below_distance is not None:
+            last_below = world.t
+        elif last_below is not None and p.z < TRAVEL - nav.altitude_tolerance - 0.1:
+            came_down = world.t
     holders = world.on_station(mission)
     if holders:
         last_covered = world.t
@@ -311,7 +341,36 @@ check("relief: station uncovered only during the handover (< 30 s)",
       longest < 30.0, f"{longest:.1f} s")
 check("relief: drones keep apart", world.min_separation >= MIN_SEPARATION,
       f"{world.min_separation:.2f} m")
+check("relief: the replacement waited above and came down only after "
+      "descend_clear_time", last_below is not None and came_down is not None
+      and came_down - last_below >= occupant.monitoring_config.descend_clear_time - 2 * DT,
+      f"{(came_down or 0) - (last_below or 0):.1f} s")
+check("relief: old and new drone never closer than 0.45 m", pair_gap >= 0.45,
+      f"{pair_gap:.2f} m")
 check("relief: no notices", not world.notices, world.notices)
+
+# ======================================================================
+# Two reliefs at the same time
+# ======================================================================
+
+world = World(4)
+mission = world.manager.create(AREA, 2)
+world.run(900, until=lambda: world.all_covered(mission))
+old = set(world.on_station(mission).values())
+for d in old:
+    world.drones[d].soc = 34.0
+ok = world.run(900, until=lambda: world.all_covered(mission)
+               and not old & set(world.on_station(mission).values())
+               and all(world.drones[d].deployment_state == DeploymentState.STORED
+                       for d in old))
+check("two reliefs: both stations taken over, both old drones home", ok,
+      f"t={world.t:.0f}s {world.on_station(mission)}")
+check("two reliefs: both released, not forced home by their battery",
+      not any(r.status.name == "FAILED" for _, r in world.responses),
+      [(r.id, r.status.name) for _, r in world.responses])
+check("two reliefs: drones keep apart, no building hit",
+      world.min_separation >= MIN_SEPARATION and not world.hit,
+      f"{world.min_separation:.2f} m")
 
 # ======================================================================
 # No drone available
@@ -444,28 +503,54 @@ def deployed_drone(x, y, z, task_target=None):
     return drone
 
 
-nav = Drone(id="probe").navigation_controller.config
-CRUISE, STATION = nav.cruise_altitude, nav.station_altitude
-
 # Up guard: a hop's climb under a hovering drone pauses, then continues.
 drone = deployed_drone(4.0, 4.0, CRUISE, task_target=(6.0, 4.0, CRUISE))
 drone.run(DT, [])
 drone._escape_phase, drone._escape_xy, drone._hop_xy = "climb", (4.0, 4.0), None
-above = [(4.0, 4.0, 1.9)]
+above = [(4.0, 4.0, STATION)]
 closest, _ = step_drone(drone, above, 5.0)
 check("up guard: the climb pauses under a hovering drone",
-      drone.pose.z < CRUISE + 0.05 and drone._escape_phase == "climb", f"z={drone.pose.z:.2f}")
+      drone.pose.z < STATION - UP_REACH and drone._escape_phase == "climb",
+      f"z={drone.pose.z:.2f}")
 step_drone(drone, [], 10.0, until=lambda: drone._escape_phase == "transit")
 check("up guard: the climb continues once it has gone",
       drone._escape_phase == "transit", drone._escape_phase)
 
-# Climb breaker: still blocked after climb_wait_timeout -> hop cancelled.
+# Climb breaker: a monitor stays above -> the drone moves aside along the
+# street after climb_wait_timeout, climbs there and finishes.
 drone = deployed_drone(4.0, 4.0, CRUISE, task_target=(6.0, 4.0, CRUISE))
 drone.run(DT, [])
 drone._escape_phase, drone._escape_xy, drone._hop_xy = "climb", (4.0, 4.0), None
-step_drone(drone, above, nav.climb_wait_timeout + 1.0)
-check("climb breaker: the hop is cancelled after climb_wait_timeout",
-      drone._escape_phase is None, drone._escape_phase)
+step_drone(drone, above, nav.climb_wait_timeout + 3.0)
+check("under a monitor: the drone moves aside after climb_wait_timeout",
+      drone._escape_phase == "aside", drone._escape_phase)
+closest, t = step_drone(drone, above, 300.0,
+                        until=lambda: drone.task_status == TaskStatus.COMPLETED,
+                        boxes=map_boxes(MissionControl().map))
+check("under a monitor: it finishes its task, clear of the monitor",
+      drone.task_status == TaskStatus.COMPLETED and closest >= MIN_SEPARATION,
+      f"t={t:.0f}s closest={closest:.2f} m")
+
+# The same in a dead end (walls on three sides), nothing forced: it gets
+# stuck by itself, right under the monitor, and only a hop gets it out.
+walls = [box(5.0, 4.0, 0.2, 2.2), box(4.0, 5.0, 2.2, 0.2), box(4.0, 3.0, 2.2, 0.2)]
+stuck_under = (4.19, 3.82)   # where it gets stuck without the monitor
+drone = deployed_drone(4.4, 4.0, CRUISE, task_target=(8.0, 4.0, CRUISE))
+phases = set()
+
+
+def dead_end_done():
+    phases.add(drone._escape_phase)
+    return drone.task_status == TaskStatus.COMPLETED
+
+
+closest, t = step_drone(drone, lambda: [(*stuck_under, STATION)], 600.0,
+                        until=dead_end_done, boxes=walls)
+check("dead end under a monitor: blocked, moved aside and got out",
+      drone.task_status == TaskStatus.COMPLETED and "aside" in phases,
+      f"t={t:.0f}s phases={sorted(map(str, phases))}")
+check("dead end under a monitor: clear of the monitor",
+      closest >= MIN_SEPARATION, f"{closest:.2f} m")
 
 # Down guard: descending to the pad with a drone hovering over it.
 drone = deployed_drone(HOME[0], HOME[1], CRUISE)
@@ -495,10 +580,10 @@ check("hop onto a monitored intersection: never near the monitor",
 check("hop onto a monitored intersection: the task completes",
       drone.task_status == TaskStatus.COMPLETED, drone.task_status.name)
 
-# Mutual wait: a hop climbing under a monitor that waits above its station.
+# A hop climbing while a monitor comes down onto the station right above.
 boxes = map_boxes(MissionControl().map)
 sweeper = deployed_drone(4.0, 4.0, CRUISE, task_target=(6.0, 4.0, CRUISE))
-monitor = Drone(id="monitor", init_pose=Pose.from_coordinates(4.0, 4.0, 2.6, 0.0),
+monitor = Drone(id="monitor", init_pose=Pose.from_coordinates(4.0, 4.0, TRAVEL, 0.0),
                 base_location=Pose.from_coordinates(*HOME, 0.0))
 monitor.deployment_state = DeploymentState.DEPLOYED
 monitor.assign_monitoring(MonitoringTaskMessage("m", Pose.from_coordinates(4.0, 4.0, STATION, 0.0)))
@@ -514,14 +599,14 @@ while t < 200.0 and not (sweeper.task_status == TaskStatus.COMPLETED and monitor
         (sweeper.pose.x, sweeper.pose.y, sweeper.pose.z),
         (monitor.pose.x, monitor.pose.y, monitor.pose.z)))
     t += DT
-check("mutual wait (hop under a waiting monitor): both finish",
+check("hop under an arriving monitor: both finish",
       sweeper.task_status == TaskStatus.COMPLETED and monitor.on_station,
       f"t={t:.0f}s sweeper={sweeper.task_status.name} monitor on station={monitor.on_station}")
-check("mutual wait (hop under a waiting monitor): kept apart",
+check("hop under an arriving monitor: kept apart",
       closest >= MIN_SEPARATION, f"{closest:.2f} m")
 
 # Mutual wait: a station that stays occupied -> the monitor moves aside.
-monitor = Drone(id="monitor", init_pose=Pose.from_coordinates(4.0, 4.0, 2.6, 0.0),
+monitor = Drone(id="monitor", init_pose=Pose.from_coordinates(4.0, 4.0, TRAVEL, 0.0),
                 base_location=Pose.from_coordinates(*HOME, 0.0))
 monitor.deployment_state = DeploymentState.DEPLOYED
 monitor.assign_monitoring(MonitoringTaskMessage("m", Pose.from_coordinates(4.0, 4.0, STATION, 0.0)))
@@ -532,7 +617,7 @@ aside = {"moved": False}
 
 
 def moved_aside():
-    if monitor.pose.z > 2.0 and abs(monitor.pose.x - 4.0) >= config.leave_offset - 0.15:
+    if monitor.pose.z > STATION + 0.3 and abs(monitor.pose.x - 4.0) >= config.leave_offset - 0.15:
         aside["moved"] = True
     return False
 

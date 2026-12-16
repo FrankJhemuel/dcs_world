@@ -199,6 +199,13 @@ class KnownObstaclesMessage:
 
 
 @dataclass
+class ClearedBuildingsMessage:
+    """All buildings cleared so far, for the map script (map.cleared)."""
+
+    buildings: list[str]
+
+
+@dataclass
 class GroundRobotStateMessage:
     """What a ground robot shares with the others (ground.state.<robot>).
 

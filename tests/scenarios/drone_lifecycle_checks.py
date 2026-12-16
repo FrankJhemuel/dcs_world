@@ -102,6 +102,12 @@ check("no COMPLETED on arrival (monitoring is persistent)",
       monitor.consume_monitoring_response() is None
       and monitor.task_status.name == "MONITORING")
 
+for _ in range(100):    # settle: moving the last centimetres costs charge too
+    monitor.run(0.05)
+for _ in range(100):   # settle onto the station altitude first
+    monitor.run(0.05)
+check("the monitor settles exactly onto the station altitude",
+      abs(monitor.pose.z - 1.0) < 0.01, round(monitor.pose.z, 3))
 soc_before = monitor.soc
 for _ in range(200):
     monitor.run(0.05)

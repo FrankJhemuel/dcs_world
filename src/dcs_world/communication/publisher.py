@@ -1,3 +1,4 @@
+import logging
 import time
 import zmq
 
@@ -7,6 +8,8 @@ from .serializer import serialize
 PUBLISHER_ENDPOINT = "tcp://127.0.0.1:5555"
 
 DEFAULT_HANDSHAKE_TIMEOUT = 10000
+
+logger = logging.getLogger(__name__)
 
 
 class Publisher:
@@ -79,7 +82,7 @@ class Publisher:
 
                 self.handshake_complete = True
 
-                print(
+                logger.info(
                     f"[Publisher] Handshake completed: "
                     f"{self.topic.decode()}"
                 )

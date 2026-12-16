@@ -800,7 +800,8 @@ class Drone(Robot):
         self._best_distance: float = float("inf")
         self._best_distance_time: float = 0.0
 
-        # Escape state: None (normal navigation), "climb", "transit", "descend".
+        # Escape state: None (normal navigation), "climb", "aside" (a blocked
+        # climb moves along the street), "transit", "descend".
         self._escape_phase: str | None = None
         self._escape_xy: tuple[float, float] = (0.0, 0.0)
 
@@ -816,8 +817,12 @@ class Drone(Robot):
         # while descending) on the way to the current target.
         self._blocked_hops: set[tuple[float, float]] = set()
 
-        # How long the hop's climb has been paused by something above.
+        # How long the hop's climb has been paused by something above, how
+        # often it moved aside because of that, and for how long now.
         self._climb_wait: float = 0.0
+        self._climb_asides: int = 0
+        self._climb_blocked_xy: tuple[float, float] = (0.0, 0.0)
+        self._aside_time: float = 0.0
 
         self.navigation_controller.reset()
 
@@ -1060,6 +1065,24 @@ class Drone(Robot):
 
         return best
 
+    def _climb_aside(self, target: Pose) -> tuple[float, float]:
+        """Where to go when a hop's climb stays blocked from above.
+
+        leave_offset along the street toward the target (_street_step). That
+        way may be what the drone is stuck on, so the next tries go the
+        opposite way and then to the sides.
+        """
+
+        x, y = self.pose.x, self.pose.y
+        step_x, step_y = self._street_step(target)
+        dx, dy = step_x - x, step_y - y
+
+        ways = ((dx, dy), (-dx, -dy), (-dy, dx), (dy, -dx))
+        way = ways[self._climb_asides % len(ways)]
+        self._climb_asides += 1
+
+        return (x + way[0], y + way[1])
+
     def _navigate_to(
         self,
         target: Pose,
@@ -1078,7 +1101,10 @@ class Drone(Robot):
         around obstacles in its way. Only if it is really stuck (see
         _stuck_reason) does it hop over what trapped it:
 
-        1. climb:   rise in place to `escape_altitude` (above the buildings)
+        1. climb:   rise in place to `escape_altitude` (above the buildings).
+                    If something stays above (a monitor on its station), the
+                    drone moves leave_offset along the street and climbs
+                    there
         2. transit: fly at that altitude to the next road intersection on the
                     way to the target (see _hop_intersection), or to the
                     target itself if it is nearer
@@ -1189,10 +1215,9 @@ class Drone(Robot):
                 dt=dt,
             )
 
-            # Something above (e.g. a monitor waiting above its station):
-            # pause the climb. If it does not clear, give up the hop and go
-            # back to normal navigation; the drone hops again later if it is
-            # still stuck. This breaks a wait on each other.
+            # Something above: pause the climb. If it does not clear (a
+            # monitor holds its station for a long time), move aside along
+            # the street and climb there.
             if self._guard_vertical(velocity):
                 self._climb_wait += dt
             else:
@@ -1203,13 +1228,14 @@ class Drone(Robot):
             if self._climb_wait >= config.climb_wait_timeout:
                 print(
                     f"[Drone] {self.id} climb blocked from above for "
-                    f"{self._climb_wait:.0f} s; hop cancelled."
+                    f"{self._climb_wait:.0f} s; moving aside."
                 )
-                self._escape_phase = None
-                self._hop_xy = None
+                self._climb_blocked_xy = (self.pose.x, self.pose.y)
+                self._escape_xy = self._climb_aside(target)
+                self._escape_phase = "aside"
                 self._climb_wait = 0.0
+                self._aside_time = 0.0
                 self.navigation_controller.reset()
-                self._restart_stuck_detection()
                 return False
 
             if (
@@ -1217,6 +1243,57 @@ class Drone(Robot):
                 <= config.altitude_tolerance
             ):
                 self._escape_phase = "transit"
+                self.navigation_controller.reset()
+
+            return False
+
+        # --------------------------------------------------
+        # ESCAPE PHASE 1B: CLIMB BLOCKED, MOVE ASIDE, THEN CLIMB THERE
+        # --------------------------------------------------
+
+        if self._escape_phase == "aside":
+
+            self._aside_time += dt
+
+            velocity = self.navigation_controller.compute_velocity(
+                current_pose=pose,
+                target_pose=Pose.from_coordinates(
+                    x=self._escape_xy[0],
+                    y=self._escape_xy[1],
+                    z=pose.z,
+                    yaw=pose.yaw,
+                ),
+                obstacle_poses=obstacle_poses,
+                dt=dt,
+            )
+            self._guard_vertical(velocity)
+            self.move(velocity, dt)
+
+            arrived = math.hypot(
+                self._escape_xy[0] - self.pose.x,
+                self._escape_xy[1] - self.pose.y,
+            ) <= config.position_tolerance
+
+            # That way is closed (e.g. the dead end it is stuck in) and the
+            # drone is still close to what blocks the climb: try another way
+            # instead of climbing right past it. After all four, climb.
+            if (
+                not arrived
+                and self._aside_time >= self.LEAVE_TIMEOUT
+                and self._climb_asides % 4 != 0
+                and math.hypot(
+                    self._climb_blocked_xy[0] - self.pose.x,
+                    self._climb_blocked_xy[1] - self.pose.y,
+                ) < self.monitoring_config.leave_offset / 2
+            ):
+                self._escape_xy = self._climb_aside(target)
+                self._aside_time = 0.0
+                self.navigation_controller.reset()
+                return False
+
+            if arrived or self._aside_time >= self.LEAVE_TIMEOUT:
+                self._escape_xy = (self.pose.x, self.pose.y)
+                self._escape_phase = "climb"
                 self.navigation_controller.reset()
 
             return False
@@ -1402,6 +1479,9 @@ class Drone(Robot):
         self._route_blocked: float = 0.0
         # Waiting above the destination this cycle.
         self._route_waiting: bool = False
+        # The descent was blocked, and for how long it has been clear since.
+        self._route_was_blocked: bool = False
+        self._route_clear: float = 0.0
 
     def _start_route(self, dest: Pose, strict_below: bool) -> None:
         """Plan a route to dest above the roofs, from where the drone is.
@@ -1439,6 +1519,8 @@ class Drone(Robot):
         self._route_z = self.pose.z
         self._route_time = 0.0
         self._route_blocked = 0.0
+        self._route_was_blocked = False
+        self._route_clear = 0.0
         if xy is not None:
             self._route_xy = xy
         self.navigation_controller.reset()
@@ -1536,7 +1618,9 @@ class Drone(Robot):
                     another leave_offset along the street and tries again.
         3. transit: cross straight to the destination above the roofs.
         4. descend: drop vertically onto it. While something is below, it
-                    waits above (route_waiting); after station_wait_timeout
+                    waits above (route_waiting) until the space below has
+                    been clear for descend_clear_time, so the drone that was
+                    there is well away; after station_wait_timeout
                     it moves leave_offset aside above the roofs, pauses
                     (ASIDE_PAUSE) and comes back, so a drone below that has
                     to climb out can do so.
@@ -1634,6 +1718,8 @@ class Drone(Robot):
         if self._something_below(dest):
             self._stop()
             self._route_waiting = True
+            self._route_was_blocked = True
+            self._route_clear = 0.0
             self._route_blocked += dt
 
             if self._route_blocked >= self.monitoring_config.station_wait_timeout:
@@ -1651,6 +1737,16 @@ class Drone(Robot):
             return False
 
         self._route_blocked = 0.0
+
+        if self._route_was_blocked:
+            self._route_clear += dt
+
+            if self._route_clear < self.monitoring_config.descend_clear_time:
+                self._stop()
+                self._route_waiting = True
+                return False
+
+            self._route_was_blocked = False
 
         self._route_move(
             Pose.from_coordinates(
@@ -1709,7 +1805,10 @@ class Drone(Robot):
             return
 
         if self.on_station:
-            self._stop()
+            # Hold, settling onto the station altitude: the arrival is
+            # accepted up to altitude_tolerance high, and a replacement
+            # waits only a little above.
+            self._hold_altitude(self._monitoring_target.z, dt)
             self._holding = True
             return
 
