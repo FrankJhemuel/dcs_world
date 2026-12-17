@@ -171,13 +171,6 @@ class GroundRobot(Robot):
         timestamp is set by the publisher."""
         return self._pop(self._civilians)
 
-    def consume_discovered_obstacles(self) -> list[str]:
-        """Map IDs of obstacles found with the front sensor since last time."""
-
-        discovered = self.navigator.discovered
-        self.navigator.discovered = []
-        return discovered
-
     def traffic_state(self) -> GroundRobotStateMessage:
         navigator = self.navigator
 

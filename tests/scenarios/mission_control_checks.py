@@ -10,6 +10,8 @@ Covers:
   unknown IDs; the menu's obstacle subscriber callback ignores them;
 - obstacle_positions fed to a PathPlanner block exactly the road segments
   the obstacles stand on (for ground robot planning);
+- position estimates: the weighted mean of the measurements and its variance,
+  invalid measurements, and what menu 3 shows;
 - formation sweep selection: the rows of an area, which drones are
   candidates, the charge needed per formation size (less with more drones),
   eligible and ineligible drones, and the choice of the drones with the
@@ -18,18 +20,24 @@ Covers:
 
 import contextlib
 import io
+import itertools
+import math
+import random
 import time
 
 import dcs_world.mission_control as app
 from dcs_world.communication.messages import ObstacleMessage
+from dcs_world.communication.serializer import deserialize, serialize
 from dcs_world.geometry import Pose, Position, Twist
 from dcs_world.robot.formation import area_columns, area_rows
+from dcs_world.robot.obstacle_sensor import ObstacleSensor
 from dcs_world.robot.utils import DeploymentState, RobotStatus
 from dcs_world.robot.utils.task_status import TaskStatus
 from dcs_world.system.model.robot_model import RobotModel
 from dcs_world.robot.utils import PathPlanner
 from dcs_world.system import MissionControl
 from dcs_world.system.model.obstacle_model import ObstacleModel
+from dcs_world.system.obstacle_estimate import ObstacleEstimate
 
 from checks import check, finish
 
@@ -79,6 +87,84 @@ check("the subscriber callback ignores unknown IDs and registers known ones",
 
 check("obstacle_positions gives the map positions",
       mission_control.obstacle_positions == [first.position, second.position, obstacles[2].position])
+
+# ------------------------------------------------------------------
+# Position estimates
+# ------------------------------------------------------------------
+
+check("no measurement, no estimate", mission_control.obstacle_estimates == {})
+
+DRONE, GROUND = 0.15 ** 2, 0.05 ** 2
+measured = [("drone_1", 3.2, 6.1, DRONE), ("drone_2", 2.9, 5.8, DRONE), ("ground_robot_1", 3.03, 6.02, GROUND)]
+
+
+def fuse(reports):
+    robot, x, y, variance = reports[0]
+    estimate = ObstacleEstimate.first(robot, Position(x, y), variance)
+    for robot, x, y, variance in reports[1:]:
+        estimate = estimate.updated(robot, Position(x, y), variance)
+    return estimate
+
+
+weights = [1 / m[3] for m in measured]
+mean = [sum(w * m[axis] for w, m in zip(weights, measured)) / sum(weights) for axis in (1, 2)]
+results = [fuse(order) for order in itertools.permutations(measured)]
+check("the estimate is the mean weighted by 1 / variance, in any order",
+      all(math.dist((e.position.x, e.position.y), mean) < 1e-9 and math.isclose(e.variance, 1 / sum(weights))
+          for e in results))
+variances = [fuse(measured[:n]).variance for n in (1, 2, 3)]
+check("every report lowers the variance", variances == sorted(variances, reverse=True) and len(set(variances)) == 3,
+      variances)
+check("one ground robot report counts as much as nine drone reports",
+      math.isclose(fuse([("drone_1", 0, 0, DRONE)] * 9).variance, GROUND))
+
+rng = random.Random(1)
+drone_sensor, ground_sensor = ObstacleSensor(0.15, 3.0, rng), ObstacleSensor(0.05, 3.0, rng)
+trials, inside = 4000, 0
+for _ in range(trials):
+    reports = [(r, p.x, p.y, v) for r, (p, v) in (
+        ("drone_1", drone_sensor.measure(first.position)), ("drone_2", drone_sensor.measure(first.position)),
+        ("ground_robot_1", ground_sensor.measure(first.position)))]
+    e = fuse(reports)
+    inside += (abs(e.position.x - first.position.x) < e.margin) + (abs(e.position.y - first.position.y) < e.margin)
+share = inside / (2 * trials)
+check("the true position is within the margin 95 % of the time", 0.94 < share < 0.96, f"{share:.3f}")
+
+for std in (0.0, -1.0, math.nan):
+    try:
+        ObstacleSensor(std, 3.0)
+        rejected = False
+    except ValueError:
+        rejected = True
+    check(f"a sensor with std {std} is rejected", rejected)
+
+with contextlib.redirect_stdout(io.StringIO()) as listing:
+    app.display_obstacles()
+check("menu: an obstacle without a measurement", "no position measured yet" in listing.getvalue())
+
+fourth = obstacles[3]
+for variance in (0.0, -1.0, math.nan, math.inf, None):
+    app.on_obstacle_message(ObstacleMessage(6.5, "drone_1", fourth.id, Position(1.0, 1.0), variance))
+app.on_obstacle_message(ObstacleMessage(6.5, "drone_1", fourth.id, Position(math.nan, 1.0), DRONE))
+check("invalid measurements are ignored, nothing is stored",
+      fourth.id not in mission_control.obstacles and fourth.id not in mission_control.obstacle_estimates)
+
+for robot, x, y, variance in measured:
+    message = ObstacleMessage(6.6, robot, first.id, Position(x, y), variance)
+    app.on_obstacle_message(deserialize(serialize(message), ObstacleMessage))
+estimate = mission_control.obstacle_estimates[first.id]
+check("reports through the callback (and the serializer) are combined",
+      estimate == fuse(measured), estimate)
+check("obstacle_positions keeps the map positions", mission_control.obstacle_positions[0] == first.position)
+
+with contextlib.redirect_stdout(io.StringIO()) as listing:
+    app.display_obstacles()
+error = math.dist((estimate.position.x, estimate.position.y), (first.position.x, first.position.y))
+check("menu: estimate, variance, reports and true error",
+      all(text in listing.getvalue() for text in (
+          f"Estimate: ({mean[0]:.2f}, {mean[1]:.2f})", "Variance: 0.0020 m² (± 0.09 m per axis, 95 %)",
+          "Reports: 3 (2 drone, 1 ground robot)", f"Error to true position: {error:.2f} m",
+          "Last detected by robot id: ground_robot_1")), listing.getvalue())
 
 # ------------------------------------------------------------------
 # A* planning with all obstacles known

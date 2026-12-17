@@ -1,7 +1,9 @@
 from dcs_world.robot.drone import Drone
 from dcs_world.communication import Subscriber, Publisher
-from dcs_world.geometry import Pose, Vector3
+from dcs_world.config.config_loader import ConfigLoader
+from dcs_world.geometry import Pose, Position, Vector3
 from dcs_world.robot.navigation.navigation_controller import ObstaclePoint
+from dcs_world.robot.obstacle_sensor import ObstacleSensingConfig, ObstacleSensor
 from dcs_world.robot.utils.deployment_state import DeploymentState
 from dcs_world.communication.messages import (
     ObstacleMessage,
@@ -150,6 +152,9 @@ def on_deactivate(msg: RobotDeactivationMessage):
     # is dropped: mission control is already storing the drone.
     self.drone.reset_pose(self.drone.base_location)
     self.drone.return_completed = False
+
+    # Otherwise it would count as seen again on the next flight.
+    self.detected_obstacles = set()
 
     set_target_pose(
         self.drone.pose,
@@ -450,25 +455,30 @@ def publish_poi_detection():
 
 
 def publish_obstacle_detection():
-    """Publish newly detected ground obstacles (once per obstacle)."""
+    """Publish the ground obstacles seen, once per sighting, with their
+    measured position."""
 
-    new_obstacles = self.detected_obstacles - self.reported_obstacles
-
-    if not new_obstacles:
+    if not self.detected_obstacles:
         return
 
     timestamp = sim.getSimulationTime()
 
-    for obstacle_id in new_obstacles:
+    for obstacle_id in self.detected_obstacles:
+        if not self.obstacle_sensor.sighted(obstacle_id, timestamp):
+            continue
+
+        x, y, _ = sim.getObjectPosition(self.obstacle_handles[obstacle_id], -1)
+        position, variance = self.obstacle_sensor.measure(Position(x, y))
+
         self.obstacle_detection_pub.publish(
             ObstacleMessage(
                 timestamp=timestamp,
                 id=self.drone.id,
                 obstacle_id=obstacle_id,
+                position=position,
+                variance=variance,
             )
         )
-
-    self.reported_obstacles |= new_obstacles
 
 
 def cleanup_pubsub():
@@ -611,6 +621,7 @@ def read_below():
 
     if object_name.startswith(OBSTACLE_PREFIX):
         self.detected_obstacles.add(object_name)
+        self.obstacle_handles[object_name] = object_handle
 
     elif object_name.startswith("building_"):
         self.detected_buildings.add(object_name)
@@ -657,7 +668,14 @@ def sysCall_init():
     self.detected_buildings = set()
     self.reported_buildings = set()
     self.detected_obstacles = set()
-    self.reported_obstacles = set()
+    self.obstacle_handles = {}  # obstacle ID -> handle
+
+    sensing = ConfigLoader.load(
+        "obstacle_sensing_config.yaml", ObstacleSensingConfig
+    )
+    self.obstacle_sensor = ObstacleSensor(
+        sensing.drone_position_std, sensing.sighting_gap
+    )
 
     self.detection_timer = 0.0
     self.last_status_time = float("-inf")

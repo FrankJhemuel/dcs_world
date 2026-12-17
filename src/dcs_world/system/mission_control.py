@@ -19,6 +19,7 @@ from dcs_world.system.model.obstacle_model import ObstacleModel
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 from dcs_world.system.model.robot_model import RobotModel
+from dcs_world.system.obstacle_estimate import ObstacleEstimate
 
 
 @dataclass
@@ -96,7 +97,10 @@ class MissionControl:
         # Civilians found, one entry per cleared building.
         self.civilians: list[CivilianModel] = []
         self.cleared: set[str] = set()   # building IDs
+        # The latest detection of each obstacle, and where the obstacle is
+        # according to all measurements so far.
         self.obstacles: dict[str, ObstacleModel] = {}
+        self.obstacle_estimates: dict[str, ObstacleEstimate] = {}
         self.pois: dict[str, POIModel] = {}
 
     # * ========================================================
@@ -122,8 +126,9 @@ class MissionControl:
     def obstacle_positions(self) -> list[Position]:
         """Return the map positions of all registered obstacles.
 
-        Ready to hand to PathPlanner.add_obstacle when planning ground robot
-        routes.
+        The map positions, not the estimates: an imprecise estimate must not
+        open or block a street. Ready to hand to PathPlanner.add_obstacle when
+        planning ground robot routes.
         """
 
         return [
@@ -446,13 +451,29 @@ class MissionControl:
     # ------------------------------------------------------
 
     def register_obstacle(self, obstacle_model: ObstacleModel) -> None:
-        """Register a detected obstacle (one entry per map obstacle)."""
+        """Register a detected obstacle (one entry per map obstacle).
+
+        A measured position improves the obstacle's estimate. Raises
+        ValueError, and stores nothing, if the obstacle is not on the map or
+        the measurement is invalid.
+        """
 
         if self.map.get_obstacle_by_id(obstacle_model.obstacle_id) is None:
             raise ValueError(
                 f"No obstacle found with ID '{obstacle_model.obstacle_id}'.")
 
+        if obstacle_model.position is not None:
+            self._update_estimate(obstacle_model)
+
         self.obstacles[obstacle_model.obstacle_id] = obstacle_model
+
+    def _update_estimate(self, measured: ObstacleModel) -> None:
+        estimate = self.obstacle_estimates.get(measured.obstacle_id)
+        add = ObstacleEstimate.first if estimate is None else estimate.updated
+
+        self.obstacle_estimates[measured.obstacle_id] = add(
+            measured.id, measured.position, measured.variance
+        )
 
     # ------------------------------------------------------
     # MONITORING

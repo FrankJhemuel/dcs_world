@@ -323,11 +323,16 @@ class CivilianMessage:
 
 @dataclass
 class ObstacleMessage:
-    """Represent observations collected by a robot regarding obstacles."""
+    """An obstacle seen by a robot, with its measured position.
+
+    variance (m², per axis) says how precise the measurement is.
+    """
 
     timestamp: float
     id: str
     obstacle_id: str
+    position: Position | None = None
+    variance: float | None = None
 
 
 @dataclass

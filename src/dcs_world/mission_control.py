@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 import uuid
 import threading
@@ -959,8 +960,47 @@ def display_pois():
 # Obstacle information
 
 
+def describe_estimate(obstacle_id: str) -> str:
+    """Where an obstacle is according to the robots, and how sure that is."""
+
+    estimate = mission_control.obstacle_estimates.get(obstacle_id)
+
+    if estimate is None:
+        return "no position measured yet"
+
+    return (
+        f"Estimate: ({estimate.position.x:.2f}, {estimate.position.y:.2f}) | "
+        f"Variance: {estimate.variance:.4f} m² "
+        f"(± {estimate.margin:.2f} m per axis, 95 %)"
+    )
+
+
+def describe_reports(obstacle_id: str) -> str:
+    """Who measured an obstacle, and how far off the estimate is."""
+
+    estimate = mission_control.obstacle_estimates.get(obstacle_id)
+
+    if estimate is None:
+        return "Reports: 0"
+
+    ground = sum(
+        count for robot_id, count in estimate.reports.items()
+        if robot_id.startswith("ground_robot_")
+    )
+    total = sum(estimate.reports.values())
+    true = mission_control.map.get_obstacle_by_id(obstacle_id).position
+    error = math.hypot(
+        estimate.position.x - true.x, estimate.position.y - true.y
+    )
+
+    return (
+        f"Reports: {total} ({total - ground} drone, {ground} ground robot) | "
+        f"Error to true position: {error:.2f} m"
+    )
+
+
 def display_obstacles():
-    """Display all obstacles detected so far."""
+    """Display all obstacles detected so far, where they are estimated to be."""
 
     obstacles = mission_control.obstacles
 
@@ -970,12 +1010,11 @@ def display_obstacles():
         print("No obstacles detected.")
         return
 
-    for obstacle_id, detection in obstacles.items():
-        obstacle = mission_control.map.get_obstacle_by_id(obstacle_id)
-
+    # A copy: the main loop may register an obstacle meanwhile.
+    for obstacle_id, detection in list(obstacles.items()):
+        print(f"Obstacle ID: {obstacle_id} | {describe_estimate(obstacle_id)}")
         print(
-            f"Obstacle ID: {obstacle.id} | "
-            f"Position: ({obstacle.position.x:.2f}, {obstacle.position.y:.2f}) | "
+            f"    {describe_reports(obstacle_id)} | "
             f"Last detected by robot id: {detection.id}"
         )
 

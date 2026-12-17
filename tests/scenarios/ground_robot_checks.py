@@ -116,9 +116,9 @@ for label, known in (("none", []), ("half", all_obstacles[::2]), ("all", all_obs
     found = [o for _, o in sim.reported]
     check(f"obstacles known: {label}: all {len(pois)} POIs reached, and home", not missed, missed)
     check(f"obstacles known: {label}: no contact", not sim.contacts, sim.contacts[:3])
-    check(f"obstacles known: {label}: new obstacles reported once, known ones never",
-          len(found) == len(set(found)) and not set(found) & set(known)
-          and bool(found) == (label != "all"), len(found))
+    check(f"obstacles known: {label}: every new obstacle is reported",
+          robot.navigator.roads.known - set(known) <= set(found)
+          and bool(set(found) - set(known)) == (label != "all"), len(found))
 check("no driving before the robot has landed", not sim.drove_in_air)
 check("home counts as reached below its height",
       robot.base_location.z == HOME_Z and arrived_z < HOME_Z)

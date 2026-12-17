@@ -116,9 +116,6 @@ class RoadNavigator:
         # Set once when the goal can't be reached: (reason, unreachable).
         self.failure: tuple[str, bool] | None = None
 
-        # Obstacle IDs found with the front sensor, for the owner to report.
-        self.discovered: list[str] = []
-
         self._leg: _Leg | None = None
         self._route: list[str] = []         # still to pass, after the leg
         self._retreat: list[Position] = []  # intersections, stepping aside
@@ -710,13 +707,8 @@ class RoadNavigator:
     # ------------------------------------------------------
 
     def _look(self, front: FrontHit) -> None:
-        if front.kind != "obstacle":
-            return
-
-        if front.name not in self.roads.known:
-            if self.roads.add_obstacle(front.name):
-                self.discovered.append(front.name)
-                self._check_leg()
+        if front.kind == "obstacle":
+            self.add_obstacle(front.name)
 
     def _check_leg(self) -> None:
         """Give up the current road if it turned out to be blocked."""

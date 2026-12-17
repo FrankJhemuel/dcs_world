@@ -12,8 +12,8 @@ Covers the heap/stall fixes and the obstacle detection pipeline:
   POIs only within DETECTION_RANGE, keeps surface normals, merges repeated
   points and forgets them after OBSTACLE_MEMORY;
 - the downward sensor records ground obstacles (not roofs or the drone's own
-  body) as obstacle detections, reported once per obstacle, and roofs as
-  POI detections;
+  body) as obstacle detections, reported once per sighting with a
+  measured position, and roofs as POI detections;
 - the upward sensor (prox_up) sets above_distance for another drone,
   ignoring the drone's own body and the road; without prox_up in the model
   it stays None;
@@ -29,6 +29,7 @@ Covers the heap/stall fixes and the obstacle detection pipeline:
 Sockets connect to the broker endpoints but no broker is needed.
 """
 
+import math
 import time
 
 from dcs_world.communication.messages import (
@@ -202,8 +203,25 @@ for _ in range(20):
     state.detected_obstacles = {"obstacle_1"}  # continuously detected
     drone_script["sysCall_actuation"]()
 
-check("a continuously detected ground obstacle is reported once",
+check("a ground obstacle in view is reported once",
       count(".obstacle") == 1, count(".obstacle"))
+reports = lambda: [m for topic, m in messages if topic.endswith(".obstacle")]
+report = reports()[-1]
+true = sim.getObjectPosition(23, -1)
+check("the report has a measured position and a drone's variance",
+      math.isclose(report.variance, 0.15 ** 2)
+      and 0 < math.dist((report.position.x, report.position.y), true[:2]) < 1.0, report)
+
+# Only the clock moves while it is out of view, so the drone doesn't finish
+# its task meanwhile.
+sim.t += 1.0
+step(0.1)
+check("out of view briefly: still the same sighting", count(".obstacle") == 1, count(".obstacle"))
+sim.t += 3.5
+step(0.1)
+check("seen again later: reported again, measured anew",
+      count(".obstacle") == 2 and reports()[-1].position != report.position, count(".obstacle"))
+state.detected_obstacles = set()
 
 # ------------------------------------------------------------------
 # Formation sweep

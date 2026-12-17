@@ -26,11 +26,13 @@ from dcs_world.communication.messages import (
     RobotReturnCompletedMessage,
     RobotStatusMessage,
 )
+from dcs_world.config.config_loader import ConfigLoader
 from dcs_world.coppelia.utils import get_next_ground_robot_id, set_model_present
 from dcs_world.geometry import Pose, Position, Vector3
 from dcs_world.robot.ground_robot import GroundRobot
 from dcs_world.robot.navigation.diff_drive import wheel_speeds
 from dcs_world.robot.navigation.road_navigator import FrontHit
+from dcs_world.robot.obstacle_sensor import ObstacleSensingConfig, ObstacleSensor
 
 # * ============================================================
 # * CONFIGURATION
@@ -221,16 +223,34 @@ def publish_events():
             f"[GroundRobot] {robot.id}: {response.status.name} {response.reason}"
         )
 
-    for obstacle_id in robot.consume_discovered_obstacles():
-        self.obstacle_pub.publish(ObstacleMessage(
-            timestamp=sim.getSimulationTime(),
-            id=robot.id,
-            obstacle_id=obstacle_id,
-        ))
-
     if robot.return_completed:
         self.return_pub.publish(RobotReturnCompletedMessage(id=robot.id))
         robot.return_completed = False
+
+
+def publish_obstacle(front):
+    """Report the obstacle ahead, once per sighting, with its measured
+    position. Known ones too: every report improves Mission Control's
+    estimate."""
+
+    if front is None or front.kind != "obstacle":
+        return
+
+    obstacle = self.robot.navigator.roads.map.get_obstacle_by_id(front.name)
+    now = sim.getSimulationTime()
+
+    if obstacle is None or not self.obstacle_sensor.sighted(obstacle.id, now):
+        return
+
+    position, variance = self.obstacle_sensor.measure(obstacle.position)
+
+    self.obstacle_pub.publish(ObstacleMessage(
+        timestamp=now,
+        id=self.robot.id,
+        obstacle_id=obstacle.id,
+        position=position,
+        variance=variance,
+    ))
 
 
 # * ============================================================
@@ -524,6 +544,13 @@ def sysCall_init():
     self.front = None
     self.detection_timer = 0.0
 
+    sensing = ConfigLoader.load(
+        "obstacle_sensing_config.yaml", ObstacleSensingConfig
+    )
+    self.obstacle_sensor = ObstacleSensor(
+        sensing.ground_robot_position_std, sensing.sighting_gap
+    )
+
     initialize_pubsub()
     publish_status()
     publish_state()
@@ -567,6 +594,7 @@ def sysCall_sensing():
     if self.detection_timer >= DETECTION_PERIOD:
         self.detection_timer = 0.0
         self.front = read_front()
+        publish_obstacle(self.front)
 
 
 def sysCall_cleanup():

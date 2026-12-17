@@ -11,7 +11,8 @@ against a fake sim and an in-process broker (fake_world.py). Covers:
   signs; no publisher handshake; status and state rates;
 - a whole investigation through the menu's commands: deployed, driven,
   hidden inside, shown again at the same place, driven home, stored;
-- an obstacle found by one robot reaches Mission Control and the others;
+- an obstacle found by one robot reaches Mission Control and the others; it
+  is reported once per sighting, with a measured position, also when known;
 - the base stores a robot that is hidden inside a building;
 - cleanup closes everything and removes the models;
 - the menu: numbering, selection of buildings;
@@ -28,7 +29,10 @@ import tempfile
 from pathlib import Path
 
 import dcs_world.mission_control as app
+from dcs_world.communication.messages import ObstacleMessage
+from dcs_world.geometry import Position
 from dcs_world.mission_log import CLEARED, clear_logs, follow, setup_logging
+from dcs_world.robot.navigation.road_navigator import FrontHit
 from dcs_world.system.model.poi_model import POIModel
 from dcs_world.world import Map
 
@@ -213,9 +217,35 @@ check("log: command, responses and notices",
           f"{building.id} is cleared.", f"{robot.id} has returned to base", "Storage response")), logged)
 app.logger.removeHandler(handler)
 check("no contact with the map", not sim.world.contacts, sim.world.contacts[:3])
-found = [m.obstacle_id for t, m in sim.bus.log if t == f"{robot.id}.obstacle"]
-check("obstacles found are reported once and registered",
-      found and len(found) == len(set(found)) and set(found) <= set(app.mission_control.obstacles), found)
+reports = [m for t, m in sim.bus.log if t == f"{robot.id}.obstacle"]
+found = [m.obstacle_id for m in reports]
+times = {i: [m.timestamp for m in reports if m.obstacle_id == i] for i in found}
+check("obstacles are reported once per sighting and registered",
+      found and all(b - a > 3.0 for t in times.values() for a, b in zip(t, t[1:]))
+      and set(found) <= set(app.mission_control.obstacles), times)
+check("reports carry a position close to the obstacle and a ground robot's variance",
+      all(math.isclose(m.variance, 0.05 ** 2) and m.position != world_map.get_obstacle_by_id(m.obstacle_id).position
+          and math.dist((m.position.x, m.position.y),
+                        (lambda p: (p.x, p.y))(world_map.get_obstacle_by_id(m.obstacle_id).position)) < 0.3
+          for m in reports), reports[:2])
+estimates = app.mission_control.obstacle_estimates
+check("Mission Control's variance falls with every report",
+      all(math.isclose(estimates[i].variance, 0.05 ** 2 / len(times[i])) for i in times),
+      {i: estimates[i].variance for i in times})
+
+# A drone saw the obstacle first: the ground robots know it, and one that
+# comes across it still reports it.
+spotter = sim.scripts[robot.id]
+known = next(o for o in world_map.obstacles if o.id not in found)
+app.on_obstacle_message(ObstacleMessage(sim.world.t, "drone_1", known.id, Position(known.position.x, known.position.y), 0.15 ** 2))
+sim.run(limit=1)
+check("an obstacle found by a drone reaches the ground robots", known.id in robot.navigator.roads.known)
+before = estimates[known.id].variance
+spotter["publish_obstacle"](FrontHit("obstacle", 0.3, known.id, known.position))
+sim.run(limit=1)
+check("a ground robot reports a known obstacle too, which lowers the variance",
+      estimates[known.id].reports == {"drone_1": 1, robot.id: 1} and estimates[known.id].variance < before / 5,
+      estimates[known.id])
 check("the other robots know them", all(set(found) <= r.navigator.roads.known for r in robots.values()))
 
 sim.bus.log.clear()

@@ -26,6 +26,8 @@ A Python library and CoppeliaSim setup for simulating a fleet of drones that exp
     - [Driving](#driving)
     - [The Ground Robot Model](#the-ground-robot-model)
   - [Communication](#communication)
+    - [Obstacle Position Estimates](#obstacle-position-estimates)
+    - [Map IDs](#map-ids)
   - [Configuration](#configuration)
   - [Development](#development)
     - [Troubleshooting](#troubleshooting)
@@ -190,7 +192,7 @@ The menu has its terminal to itself. Everything that happens in the background (
 |---|---|
 | 1 | List registered robots with their status, deployment state, task and battery |
 | 2 | List the points of interest (POIs) found so far: open, in progress or cleared (with the civilians found) |
-| 3 | List the ground obstacles detected so far |
+| 3 | List the ground obstacles detected so far: estimated position, its variance, the number of reports, and the distance to the true position |
 | 4 | Plan a formation sweep (exploration) over the whole map or a custom area |
 | 5 | Send a drone to a single waypoint |
 | 6 | Plan a monitoring mission over the whole map or a custom area |
@@ -344,7 +346,7 @@ Ground robots clear the POIs the drones find. They have the same states and the 
 ### Driving
 
 - **Routes.** A\* along the roads, from intersection to intersection, around all known obstacles. The route is planned again at every intersection. The robot turns on the spot at an intersection and drives along the centre of the street.
-- **Obstacles.** Ground obstacles block a street completely. A robot that sees a new one with its front sensor reports it once, returns to the last intersection if it has already left it, and plans again. Mission Control passes every newly detected obstacle on to all ground robots.
+- **Obstacles.** Ground obstacles block a street completely. A robot reports the ones it sees with its front sensor. If it sees a new one, it returns to the last intersection if it has already left it, and plans again. Mission Control passes every newly detected obstacle on to all ground robots.
 - **Right of way.** A street fits one robot, so each street and intersection is used by one robot at a time. Robots publish what they hold, what they want and the route they still have ahead, and settle it among themselves: a robot enters only what no other holds, and the lower number goes first if two ask at once. If two meet head-on, the one with the higher number drives aside to an intersection the other doesn't need and waits until it has passed. A robot that waits longer than `claim_timeout` for any other reason plans around the occupied street.
 - **Jams.** A robot that has waited three times `claim_timeout` for a street, or hasn't come closer to its goal for 90 s, goes first until it gets there. The others clear its route: each drives to the nearest free intersection off it, and if robots are in the way, those move up one place. This happens, for example, when a robot leaves the base while others are queuing to come home.
 - **Stuck.** A robot that is commanded to move but doesn't for `stuck_time` reverses and tries again. After three tries it reports `FAILED` and tries to get home.
@@ -393,7 +395,24 @@ Messages are Python dataclasses serialized as JSON and exchanged through the bro
 | `map.cleared` | Mission Control → map script | `ClearedBuildingsMessage`: all cleared buildings, sent on every change and repeated every 2 s |
 | `ground.state.<ground robot>` | ground robot → other ground robots | `GroundRobotStateMessage` |
 
-Robots send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. The status includes the drone's base location, which Mission Control uses for the charge estimate. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Each detected ground obstacle is also reported once per drone.
+Robots send their status at about 5 Hz while deployed and 1 Hz while stored, and also immediately when activated or deactivated. The status includes the drone's base location, which Mission Control uses for the charge estimate. Each detected building is reported once per drone. Mission Control then checks whether the building is actually a POI. Ground obstacles are reported once per sighting: a robot reports the same obstacle again only after it has been out of view for `sighting_gap`.
+
+### Obstacle Position Estimates
+
+Robots report where they measured an obstacle and how precise the measurement is (its variance). The measurement is simulated: the obstacle's true centre plus a random error in x and y. Drones measure with a standard deviation of 0.15 m, ground robots with 0.05 m (`obstacle_sensing_config.yaml`).
+
+Mission Control combines all reports of an obstacle into one estimate, weighting each report by 1 / variance (a Kalman filter for something that doesn't move). With the default values, one ground robot report counts as much as nine drone reports. Every report lowers the variance of the estimate. Menu option 3 shows:
+
+```
+Obstacle ID: obstacle_4 | Estimate: (3.04, 6.01) | Variance: 0.0020 m² (± 0.09 m per axis, 95 %)
+    Reports: 3 (2 drone, 1 ground robot) | Error to true position: 0.04 m | Last detected by robot id: ground_robot_2
+```
+
+The true x is within the ± of the estimated x with a probability of 95 %, and so is the true y. The error is the actual distance to the obstacle on the map, which a real Mission Control would not know.
+
+The estimates are for information only. Routes are planned with the obstacles' IDs and map positions, so an imprecise estimate never opens or blocks a street.
+
+### Map IDs
 
 Buildings and ground obstacles are identified by their map IDs (`building_<n>`, `obstacle_<n>`), which are also their object names in the scene. Mission Control generates the same map from the same configuration and looks the IDs up there. Ground robots plan their routes around the detected obstacles with the A* `PathPlanner`, which treats an obstacle within 0.3 m of a road segment as blocking it.
 
@@ -410,6 +429,7 @@ All configuration files are in `config/`. Values not set in a file fall back to 
 | `drone_config.yaml` | `Drone` | `max_speed`, battery consumption per meter and per second hovering (`charge_use_rate_per_second_idling`), `battery_reserve`, `return_safety_factor`, `battery_charge_rate` |
 | `ground_robot_config.yaml` | `GroundRobot`, Mission Control | `max_speed`, `max_turn_rate`, `turn_gain` (makes up for wheel slip when turning), battery, `route_margin` of the estimates, `claim_timeout`, `stuck_time`, `pad_clearance` |
 | `nav_controller_config.yaml` | `NavigationController`, Mission Control | Speed limits, controller gains, goal tolerances, obstacle influence distance and repulsion gain, hop over obstacles (altitude, stuck detection, timeout), altitude layers (`cruise_altitude`, `station_altitude`, `escape_altitude`), vertical guards (`below_clearance`, `climb_wait_timeout`) |
+| `obstacle_sensing_config.yaml` | `Drone` and `GroundRobot` scripts | Precision of obstacle measurements (`drone_position_std`, `ground_robot_position_std`), `sighting_gap` between reports of the same obstacle |
 | `monitoring_config.yaml` | `Drone`, Mission Control | `min_monitor_time` (eligibility), relief timing (`relief_factor`, `relief_margin`, `deploy_overhead`), `leave_offset`, `station_wait_timeout`, `descend_clear_time` |
 | `formation_config.yaml` | `FormationSweep`, Mission Control | `peer_timeout`, `assembly_timeout`, `state_period`, speed matching (`speed_gain`, `min_speed_scale`), deployment of every mission (`pad_clearance`, `pad_clear_timeout`), `energy_margin` of the charge estimates |
 
@@ -447,6 +467,8 @@ Project files:
 - One street to the base carries about six ground robots. With more, they still get through, but spend much of their time making room for each other.
 - A ground robot that was deployed by hand and has no task occupies the deployment point: no other ground robot is deployed until it gets a task or is stored.
 - If the robot that finishes a building's work leaves it in the same moment because of low battery, the building is cleared but its civilians are not reported.
+- The error of obstacle measurements is simulated, and independent for every sighting. Real sensors also have errors that repeat, which more reports don't average out.
+- Obstacle estimates are kept in memory only, like everything Mission Control knows: they start again when it is restarted.
 - Drones don't use the A* `PathPlanner`; they fly straight to their waypoints.
 - In a formation sweep, the rest of a dropped member's current row is not swept. A member that is dropped by the others while the strip is changing can, rarely, end up with a different split from the rest.
 - A formation sweep flies along the rows, so vertical road segments are only flown over on the edge streets, and ground obstacles on the other vertical segments are not detected.

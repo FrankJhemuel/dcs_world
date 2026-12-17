@@ -15,6 +15,7 @@ from dcs_world.communication.serializer import deserialize, serialize
 from dcs_world.geometry import Pose, Position
 from dcs_world.robot.ground_robot import GroundRobot
 from dcs_world.robot.navigation.road_navigator import FrontHit
+from dcs_world.robot.obstacle_sensor import ObstacleSensor
 from dcs_world.robot.utils import DeploymentState
 
 LENGTH, WIDTH = 0.65062, 0.3852
@@ -81,7 +82,8 @@ class GroundSim:
         self.actual: dict[str, Pose] = {}
         self.frozen: set[str] = set()
         self.contacts: list[str] = []
-        self.reported: list[tuple[str, str]] = []   # (robot, obstacle)
+        self.reported: list[tuple[str, str]] = []   # (robot, obstacle), one per sighting
+        self.sensors: dict[str, ObstacleSensor] = {}
         self.shared: list[str] = []      # resources held by two robots
         self.max_held = 0                # most roads and crossings one robot held
         self.min_gap = math.inf
@@ -150,7 +152,8 @@ class GroundSim:
             p = self.actual[robot.id]
             p.z = max(ROAD_Z, p.z - 1.0 * DT)      # falls onto the road
             airborne = p.z > ROAD_Z
-            robot.run(DT, p, self.front(robot) if not robot.hidden else None)
+            front = self.front(robot) if not robot.hidden else None
+            robot.run(DT, p, front)
 
             v, w = robot.velocity.linear.x, robot.velocity.angular.z
             if airborne:
@@ -165,8 +168,11 @@ class GroundSim:
                 p.y += v * math.sin(p.yaw) * DT
                 p.yaw = math.atan2(math.sin(p.yaw + w * DT), math.cos(p.yaw + w * DT))
 
-            for obstacle in robot.consume_discovered_obstacles():
-                self.reported.append((robot.id, obstacle))
+            # As in coppelia/ground_robot.py; nothing here uses the position.
+            if front is not None and front.kind == "obstacle":
+                sensor = self.sensors.setdefault(robot.id, ObstacleSensor(0.05, 3.0))
+                if sensor.sighted(front.name, self.t):
+                    self.reported.append((robot.id, front.name))
 
         if self.t >= self._next_state:
             self._next_state = self.t + STATE_PERIOD

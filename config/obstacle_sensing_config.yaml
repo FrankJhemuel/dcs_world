@@ -1,0 +1,14 @@
+# How precisely robots measure the position of a ground obstacle. A measurement
+# is the obstacle's true centre plus a random error (Gaussian, per axis).
+# See src/dcs_world/robot/obstacle_sensor.py and
+# src/dcs_world/system/obstacle_estimate.py.
+
+# Standard deviation (m) of the error in x and in y. Mission Control weighs a
+# report by 1 / std^2, so with these values one ground robot report counts as
+# much as nine drone reports.
+drone_position_std: 0.15
+ground_robot_position_std: 0.05
+
+# A robot reports an obstacle once per sighting: again only after it has been
+# out of view for this long (s).
+sighting_gap: 3.0
